@@ -777,10 +777,21 @@ void msm_gem_active_put(struct drm_gem_object *obj)
 
 int msm_gem_cpu_prep(struct drm_gem_object *obj, uint32_t op, ktime_t *timeout)
 {
+	struct msm_gem_object *msm_obj;
+	struct drm_device *dev;
 	bool write = !!(op & MSM_PREP_WRITE);
 	unsigned long remain =
 		op & MSM_PREP_NOSYNC ? 0 : timeout_to_jiffies(timeout);
 	long ret;
+
+	if (!obj)
+		return -EINVAL;
+
+	msm_obj = to_msm_bo(obj);
+	dev = obj->dev;
+
+	if (!msm_obj || !dev)
+		return -EINVAL;
 
 	ret = dma_resv_wait_timeout_rcu(obj->resv, write,
 						  true,  remain);
