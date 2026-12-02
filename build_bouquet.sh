@@ -66,8 +66,8 @@ done
 
 ########## Preparation Phase ##########
 
-echo -e "${gre}Building kernel with Slim LLVM 23.1.6 $white"
-CLANG_PATH=~/build_toolchain/llvm-23.1.6-x86_64/bin
+echo -e "${gre}Building kernel with Slim LLVM 23.1.7 $white"
+CLANG_PATH=~/build_toolchain/llvm-23.1.7-x86_64/bin
 
 export PATH=$(realpath $CLANG_PATH):$(realpath ${KDIR}/build-tools):${PATH}
 
