@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 
@@ -138,6 +138,8 @@ struct rsc_drv_top {
  * @ipc_log_ctx:        IPC logger handle
  * @genpd_nb:           PM Domain notifier
  * @dev:                RSC device
+ * @fast_path_msg:      Fast-path TCS request registered at init, used to
+ *                      reprogram the TCS after Deepsleep/Hibernation.
  */
 struct rsc_drv {
 	const char *name;
@@ -156,6 +158,7 @@ struct rsc_drv {
 	void *ipc_log_ctx;
 	struct notifier_block genpd_nb;
 	struct device *dev;
+	struct tcs_request fast_path_msg;
 };
 
 extern bool rpmh_standalone;

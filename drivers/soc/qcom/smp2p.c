@@ -2,7 +2,7 @@
 /*
  * Copyright (c) 2015, Sony Mobile Communications AB.
  * Copyright (c) 2012-2013, 2018-2019 The Linux Foundation. All rights reserved.
- * Copyright (c) 2023, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/interrupt.h>
@@ -528,13 +528,18 @@ static int qcom_smp2p_alloc_outbound_item(struct qcom_smp2p *smp2p)
 	out->features = SMP2P_FEATURES;
 
 	/*
+	 * The memset above cleared SMP2P_FLAGS_RESTART_ACK_BIT, so drop the
+	 * cached ack to match. qcom_smp2p_check_ssr() then re-syncs it against
+	 * the remote's restart bit, which hibernation does not change.
+	 */
+	smp2p->ssr_ack = false;
+
+	/*
 	 * Make sure the rest of the header is written before we validate the
 	 * item by writing a valid version number.
 	 */
 	wmb();
 	out->version = SMP2P_VERSION;
-
-	qcom_smp2p_kick(smp2p);
 
 	smp2p->out = out;
 
@@ -672,9 +677,6 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 		goto unwind_interfaces;
 	}
 
-	/* Kick the outgoing edge after allocating entries */
-	qcom_smp2p_kick(smp2p);
-
 	smp2p->irq_devname = kasprintf(GFP_KERNEL, "smp2p_%d", smp2p->remote_pid);
 	if (!smp2p->irq_devname) {
 		ret = -ENOMEM;
@@ -691,6 +693,9 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	}
 
 	enable_irq_wake(smp2p->irq);
+
+	/* Kick the outgoing edge after allocating entries */
+	qcom_smp2p_kick(smp2p);
 
 	return 0;
 
@@ -786,6 +791,7 @@ static int qcom_smp2p_restore(struct device *dev)
 		}
 	}
 
+	enable_irq(smp2p->irq);
 	enable_irq_wake(smp2p->irq);
 	/* Kick the outgoing edge after allocating entries */
 	qcom_smp2p_kick(smp2p);
@@ -808,6 +814,14 @@ static int qcom_smp2p_freeze(struct device *dev)
 	struct smp2p_entry *next_entry;
 
 	disable_irq_wake(smp2p->irq);
+
+	/*
+	 * .freeze runs before suspend_device_irqs(), so the edge is still live
+	 * here. Without this a remote kick would re-enumerate the edge and undo
+	 * the teardown below before the snapshot is taken.
+	 */
+	disable_irq(smp2p->irq);
+
 	/* Walk through the out bound list and release state and entry */
 	list_for_each_entry_safe(entry, next_entry, &smp2p->outbound, node) {
 		qcom_smem_state_unregister(entry->state);
@@ -816,13 +830,23 @@ static int qcom_smp2p_freeze(struct device *dev)
 	}
 	INIT_LIST_HEAD(&smp2p->outbound);
 
-	/* Walk through the in bound list and reset last value */
-	list_for_each_entry_safe(entry, next_entry, &smp2p->inbound, node) {
+	/*
+	 * entry->value points into the remote's smem item, which is re-acquired
+	 * at a possibly different address after restore. Drop the stale
+	 * pointers so qcom_smp2p_notify_in() skips these entries until the
+	 * remote re-publishes them.
+	 */
+	list_for_each_entry(entry, &smp2p->inbound, node) {
 		entry->last_value = 0;
+		entry->value = NULL;
 	}
-	/* make null to point it to valid smem item during first interrupt */
+
+	/* Force re-enumeration and re-negotiation on the first interrupt */
 	smp2p->in = NULL;
 	smp2p->valid_entries = 0;
+	smp2p->open = false;
+	smp2p->ssr_ack_enabled = false;
+
 	return 0;
 }
 
