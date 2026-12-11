@@ -1093,6 +1093,7 @@ static ssize_t acc_write(struct file *fp, const char __user *buf,
 static long acc_ioctl(struct file *fp, unsigned code, unsigned long value)
 {
 	struct acc_dev *dev = fp->private_data;
+	char str[ACC_STRING_SIZE];
 	char *src = NULL;
 	int ret;
 
@@ -1116,15 +1117,30 @@ static long acc_ioctl(struct file *fp, unsigned code, unsigned long value)
 		src = dev->serial;
 		break;
 	case ACCESSORY_IS_START_REQUESTED:
-		return dev->start_requested;
+		spin_lock_irq(&dev->lock);
+		ret = dev->cleanup ? -ENODEV : dev->start_requested;
+		spin_unlock_irq(&dev->lock);
+		return ret;
 	case ACCESSORY_GET_AUDIO_MODE:
-		return dev->audio_mode;
+		spin_lock_irq(&dev->lock);
+		ret = dev->cleanup ? -ENODEV : dev->audio_mode;
+		spin_unlock_irq(&dev->lock);
+		return ret;
 	}
 	if (!src)
 		return -EINVAL;
 
-	ret = strlen(src) + 1;
-	if (copy_to_user((void __user *)value, src, ret))
+	/* the strings are rewritten from ep0 completion context */
+	spin_lock_irq(&dev->lock);
+	if (dev->cleanup) {
+		spin_unlock_irq(&dev->lock);
+		return -ENODEV;
+	}
+	strscpy(str, src, sizeof(str));
+	spin_unlock_irq(&dev->lock);
+
+	ret = strlen(str) + 1;
+	if (copy_to_user((void __user *)value, str, ret))
 		ret = -EFAULT;
 	return ret;
 }
@@ -1180,7 +1196,7 @@ static const struct file_operations acc_fops = {
 	.read = acc_read,
 	.write = acc_write,
 	.unlocked_ioctl = acc_ioctl,
-	.compat_ioctl = acc_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 	.open = acc_open,
 	.release = acc_release,
 };
