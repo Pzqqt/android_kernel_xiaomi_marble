@@ -53,6 +53,9 @@
 
 #define PROTOCOL_VERSION    2
 
+#define ACC_MAX_HID_DESC_SIZE	HID_MAX_DESCRIPTOR_SIZE
+#define ACC_MAX_HID_DEVICES	32
+
 /* String IDs */
 #define INTERFACE_STRING_INDEX	0
 
@@ -163,6 +166,9 @@ struct acc_dev {
 
 	/* list of dead HID devices to unregister */
 	struct list_head	dead_hid_list;
+
+	/* number of acc_hid_dev allocated and not yet freed, under lock */
+	unsigned int hid_count;
 
 	/* set by acc_cleanup(); no work may be scheduled afterwards */
 	bool cleanup;
@@ -820,10 +826,12 @@ static int acc_register_hid_locked(struct acc_dev *dev, int id, int desc_length)
 {
 	struct acc_hid_dev *hid;
 
-	/* report descriptor length must be > 0 */
-	if (desc_length <= 0)
+	/* report descriptor length must be > 0 and within HID limits */
+	if (desc_length <= 0 || desc_length > ACC_MAX_HID_DESC_SIZE)
 		return -EINVAL;
 
+	if (dev->hid_count >= ACC_MAX_HID_DEVICES)
+		return -EBUSY;
 	/* replace HID if one already exists with this ID */
 	hid = acc_hid_get(&dev->hid_list, id);
 	if (!hid)
@@ -835,6 +843,7 @@ static int acc_register_hid_locked(struct acc_dev *dev, int id, int desc_length)
 	if (!hid)
 		return -ENOMEM;
 
+	dev->hid_count++;
 	list_add(&hid->list, &dev->new_hid_list);
 	acc_schedule_hid_work(dev);
 
@@ -1716,14 +1725,20 @@ static int acc_hid_init(struct acc_hid_dev *hdev)
 	return 0;
 }
 
-static void acc_hid_delete(struct acc_hid_dev *hid)
+static void acc_hid_delete(struct acc_dev *dev, struct acc_hid_dev *hid)
 {
+	unsigned long flags;
+
 	kfree(hid->report_desc);
 	kfree(hid);
+
+	spin_lock_irqsave(&dev->lock, flags);
+	dev->hid_count--;
+	spin_unlock_irqrestore(&dev->lock, flags);
 }
 
 /* Unregister and free HID devices that are on a private list. */
-static void acc_hid_reap(struct list_head *dead_list)
+static void acc_hid_reap(struct acc_dev *dev, struct list_head *dead_list)
 {
 	struct acc_hid_dev *hid, *temp;
 
@@ -1731,7 +1746,7 @@ static void acc_hid_reap(struct list_head *dead_list)
 		list_del(&hid->list);
 		if (hid->hid)
 			hid_destroy_device(hid->hid);
-		acc_hid_delete(hid);
+		acc_hid_delete(dev, hid);
 	}
 }
 
@@ -1764,7 +1779,7 @@ static void acc_hid_work(struct work_struct *data)
 		hid = list_entry(entry, struct acc_hid_dev, list);
 		if (acc_hid_init(hid)) {
 			pr_err("can't add HID device %p\n", hid);
-			acc_hid_delete(hid);
+			acc_hid_delete(dev, hid);
 		} else {
 			spin_lock_irqsave(&dev->lock, flags);
 			list_move(&hid->list, &dev->hid_list);
@@ -1773,7 +1788,7 @@ static void acc_hid_work(struct work_struct *data)
 	}
 
 	/* remove dead HID devices */
-	acc_hid_reap(&dead_list);
+	acc_hid_reap(dev, &dead_list);
 }
 
 static int acc_function_set_alt(struct usb_function *f,
@@ -1950,7 +1965,7 @@ static void acc_cleanup(void)
 	list_splice_init(&dev->new_hid_list, &dead_list);
 	list_splice_init(&dev->dead_hid_list, &dead_list);
 	spin_unlock_irqrestore(&dev->lock, flags);
-	acc_hid_reap(&dead_list);
+	acc_hid_reap(dev, &dead_list);
 
 	misc_deregister(&acc_device);
 	mutex_unlock(&acc_setup_lock);
