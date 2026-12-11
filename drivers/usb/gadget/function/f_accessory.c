@@ -163,6 +163,7 @@ struct acc_dev {
 	bool rx_busy;
 	bool rx_in_flight;
 	bool rx_discard;
+	bool ep_resetting;
 	unsigned int tx_pending;
 
 	/* delayed work for handling ACCESSORY_START */
@@ -466,7 +467,7 @@ static void acc_complete_in(struct usb_ep *ep, struct usb_request *req)
 	unsigned long flags;
 
 	spin_lock_irqsave(&dev->lock, flags);
-	if (req->status == -ESHUTDOWN) {
+	if (req->status == -ESHUTDOWN && !dev->ep_resetting) {
 		pr_debug("acc_complete_in set disconnected");
 		acc_set_disconnected(dev);
 		dev->rx_done = 0;
@@ -488,7 +489,7 @@ static void acc_complete_out(struct usb_ep *ep, struct usb_request *req)
 	unsigned long flags;
 
 	spin_lock_irqsave(&dev->lock, flags);
-	if (req->status == -ESHUTDOWN) {
+	if (req->status == -ESHUTDOWN && !dev->ep_resetting) {
 		pr_debug("acc_complete_out set disconnected");
 		acc_set_disconnected(dev);
 		wake_up(&dev->write_wq);
@@ -1032,6 +1033,8 @@ static int create_bulk_endpoints(struct acc_dev *dev,
 	ep = usb_ep_autoconfig(cdev->gadget, out_desc);
 	if (!ep) {
 		DBG(cdev, "usb_ep_autoconfig for ep_out failed\n");
+		usb_ep_autoconfig_release(dev->ep_in);
+		dev->ep_in = NULL;
 		return -ENODEV;
 	}
 	DBG(cdev, "usb_ep_autoconfig for ep_out got %s\n", ep->name);
@@ -1066,8 +1069,12 @@ fail:
 		acc_request_free(dev->rx_req[i], dev->ep_out);
 		dev->rx_req[i] = NULL;
 	}
+	usb_ep_autoconfig_release(dev->ep_in);
+	usb_ep_autoconfig_release(dev->ep_out);
+	dev->ep_in = NULL;
+	dev->ep_out = NULL;
 
-	return -1;
+	return -ENOMEM;
 }
 
 static ssize_t acc_read(struct file *fp, char __user *buf,
@@ -1856,15 +1863,21 @@ __acc_function_bind(struct usb_configuration *c,
 
 	/* allocate interface ID(s) */
 	id = usb_interface_id(c, f);
-	if (id < 0)
+	if (id < 0) {
+		if (configfs)
+			dev->cdev = NULL;
 		return id;
+	}
 	acc_interface_desc.bInterfaceNumber = id;
 
 	/* allocate endpoints */
 	ret = create_bulk_endpoints(dev, &acc_fullspeed_in_desc,
 			&acc_fullspeed_out_desc);
-	if (ret)
+	if (ret) {
+		if (configfs)
+			dev->cdev = NULL;
 		return ret;
+	}
 
 	/* support high speed hardware */
 	acc_highspeed_in_desc.bEndpointAddress =
@@ -1926,6 +1939,7 @@ static void
 acc_function_unbind(struct usb_configuration *c, struct usb_function *f)
 {
 	struct acc_dev	*dev = func_to_dev(f);
+	struct usb_ep *ep_in, *ep_out;
 	struct usb_request *req;
 	int i;
 
@@ -1950,11 +1964,25 @@ acc_function_unbind(struct usb_configuration *c, struct usb_function *f)
 	dev->rx_done = 0;
 	spin_unlock_irq(&dev->lock);
 
-	while ((req = req_get(dev, &dev->tx_idle)))
-		acc_request_free(req, dev->ep_in);
-	for (i = 0; i < RX_REQ_MAX; i++) {
-		acc_request_free(dev->rx_req[i], dev->ep_out);
-		dev->rx_req[i] = NULL;
+	spin_lock_irq(&dev->ep_lock);
+	ep_in = dev->ep_in;
+	ep_out = dev->ep_out;
+	dev->ep_in = NULL;
+	dev->ep_out = NULL;
+	dev->cdev = NULL;
+	spin_unlock_irq(&dev->ep_lock);
+
+	if (ep_in) {
+		while ((req = req_get(dev, &dev->tx_idle)))
+			acc_request_free(req, ep_in);
+		usb_ep_autoconfig_release(ep_in);
+	}
+	if (ep_out) {
+		for (i = 0; i < RX_REQ_MAX; i++) {
+			acc_request_free(dev->rx_req[i], ep_out);
+			dev->rx_req[i] = NULL;
+		}
+		usb_ep_autoconfig_release(ep_out);
 	}
 
 	acc_hid_unbind(dev);
@@ -2107,7 +2135,34 @@ static int acc_function_set_alt(struct usb_function *f,
 
 	DBG(cdev, "acc_function_set_alt intf: %d alt: %d\n", intf, alt);
 
+	if (alt != 0)
+		return -EINVAL;
+
 	spin_lock_irqsave(&dev->ep_lock, flags);
+	if (!dev->ep_in || !dev->ep_out) {
+		ret = -ENODEV;
+		goto err_unlock;
+	}
+
+	if (dev->ep_in->enabled || dev->ep_out->enabled) {
+		int err_in = 0, err_out = 0;
+
+		spin_lock(&dev->lock);
+		dev->ep_resetting = true;
+		dev->online = 0;
+		dev->rx_done = 0;
+		if (dev->rx_in_flight)
+			dev->rx_discard = true;
+		spin_unlock(&dev->lock);
+		if (dev->ep_in->enabled)
+			err_in = usb_ep_disable(dev->ep_in);
+		if (dev->ep_out->enabled)
+			err_out = usb_ep_disable(dev->ep_out);
+		ret = err_in ?: err_out;
+		if (ret)
+			goto err_unlock;
+	}
+
 	ret = config_ep_by_speed(cdev->gadget, f, dev->ep_in);
 	if (ret)
 		goto err_unlock;
@@ -2117,8 +2172,10 @@ static int acc_function_set_alt(struct usb_function *f,
 		goto err_unlock;
 
 	ret = config_ep_by_speed(cdev->gadget, f, dev->ep_out);
-	if (ret)
+	if (ret) {
+		usb_ep_disable(dev->ep_in);
 		goto err_unlock;
+	}
 
 	ret = usb_ep_enable(dev->ep_out);
 	if (ret) {
@@ -2131,6 +2188,7 @@ static int acc_function_set_alt(struct usb_function *f,
 	dev->rx_done = 0;
 	if (dev->rx_in_flight)
 		dev->rx_discard = true;
+	dev->ep_resetting = false;
 	dev->online = 1;
 	dev->disconnected = 0; /* if online then not disconnected */
 	spin_unlock(&dev->lock);
@@ -2138,21 +2196,32 @@ static int acc_function_set_alt(struct usb_function *f,
 
 	/* readers may be blocked waiting for us to go online */
 	wake_up(&dev->read_wq);
+	wake_up(&dev->write_wq);
 	return 0;
 
 err_unlock:
+	spin_lock(&dev->lock);
+	if (dev->ep_resetting) {
+		acc_set_disconnected(dev);
+		dev->ep_resetting = false;
+	}
+	spin_unlock(&dev->lock);
 	spin_unlock_irqrestore(&dev->ep_lock, flags);
+	wake_up(&dev->read_wq);
+	wake_up(&dev->write_wq);
 	return ret;
 }
 
 static void acc_function_disable(struct usb_function *f)
 {
 	struct acc_dev	*dev = func_to_dev(f);
-	struct usb_composite_dev	*cdev = dev->cdev;
+	struct usb_composite_dev	*cdev;
 	unsigned long flags;
 
-	DBG(cdev, "acc_function_disable\n");
 	spin_lock_irqsave(&dev->ep_lock, flags);
+	cdev = dev->cdev;
+	if (cdev)
+		DBG(cdev, "acc_function_disable\n");
 	spin_lock(&dev->lock);
 	acc_set_disconnected(dev); /* this now only sets disconnected */
 	dev->online = 0; /* so now need to clear online flag here too */
@@ -2164,13 +2233,13 @@ static void acc_function_disable(struct usb_function *f)
 		usb_ep_disable(dev->ep_in);
 	if (dev->ep_out)
 		usb_ep_disable(dev->ep_out);
+	if (cdev)
+		VDBG(cdev, "%s disabled\n", dev->function.name);
 	spin_unlock_irqrestore(&dev->ep_lock, flags);
 
 	/* readers and writers may be blocked waiting on a request */
 	wake_up(&dev->read_wq);
 	wake_up(&dev->write_wq);
-
-	VDBG(cdev, "%s disabled\n", dev->function.name);
 }
 
 static int acc_setup(void)
