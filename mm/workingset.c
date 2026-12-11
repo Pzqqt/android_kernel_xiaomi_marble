@@ -244,31 +244,32 @@ static void *lru_gen_eviction(struct page *page)
 
 static void lru_gen_refault(struct page *page, void *shadow)
 {
-	int hist, tier, refs;
+	int refs;
 	int memcg_id;
 	bool workingset;
 	unsigned long token;
 	unsigned long min_seq;
 	struct lruvec *lruvec;
+	struct lruvec *eviction_lruvec;
 	struct lru_gen_struct *lrugen;
 	struct mem_cgroup *memcg;
+	struct mem_cgroup *eviction_memcg;
 	struct pglist_data *pgdat;
 	int type = page_is_file_lru(page);
 	int delta = thp_nr_pages(page);
 
 	unpack_shadow(shadow, &memcg_id, &pgdat, &token, &workingset);
 
-	if (pgdat != page_pgdat(page))
-		return;
-
 	rcu_read_lock();
 
-	memcg = page_memcg_rcu(page);
-	if (memcg_id != mem_cgroup_id(memcg))
+	eviction_memcg = mem_cgroup_from_id(memcg_id);
+	if (!mem_cgroup_disabled() && !eviction_memcg)
 		goto unlock;
 
-	lruvec = mem_cgroup_lruvec(memcg, pgdat);
-	lrugen = &lruvec->lrugen;
+	eviction_lruvec = mem_cgroup_lruvec(eviction_memcg, pgdat);
+	memcg = page_memcg_rcu(page);
+	lruvec = mem_cgroup_lruvec(memcg, page_pgdat(page));
+	lrugen = &eviction_lruvec->lrugen;
 
 	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + type, delta);
 
@@ -276,12 +277,25 @@ static void lru_gen_refault(struct page *page, void *shadow)
 	if ((token >> LRU_REFS_WIDTH) != (min_seq & (EVICTION_MASK >> LRU_REFS_WIDTH)))
 		goto unlock;
 
-	hist = lru_hist_from_seq(min_seq);
 	/* see the comment in page_lru_refs() */
 	refs = (token & (BIT(LRU_REFS_WIDTH) - 1)) + workingset;
-	tier = lru_tier_from_refs(refs);
 
-	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
+	/*
+	 * If the page was evicted from a different memcg (or node) than the
+	 * one it is being refaulted into, e.g. a shared file page that was
+	 * charged to another process's memcg, the per-tier refault feedback
+	 * belongs to the lruvec it was evicted from, so leave that alone.
+	 * Like the classic LRU, still account the refault to the lruvec the
+	 * page is being added to, and restore PG_workingset below if the
+	 * eviction was recent.
+	 */
+	if (eviction_lruvec == lruvec) {
+		int hist = lru_hist_from_seq(min_seq);
+		int tier = lru_tier_from_refs(refs);
+
+		atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
+	}
+
 	mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE_BASE + type, delta);
 
 	/*
