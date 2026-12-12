@@ -817,10 +817,17 @@ static void dsi_display_set_cmd_tx_ctrl_flags(struct dsi_display *display,
 		if (msg->flags & MIPI_DSI_MSG_ASYNC_OVERRIDE)
 				flags |= DSI_CTRL_CMD_ASYNC_WAIT;
 
-#ifdef CONFIG_MACH_XIAOMI_GARNET
 		/* video panel update 51 use async wait*/
-		if (mi_get_panel_id(display->panel->mi_cfg.mi_panel_id) == N16_PANEL_PB ||
-			mi_get_panel_id(display->panel->mi_cfg.mi_panel_id) == N16_PANEL_PA) {
+		if (false
+#ifdef CONFIG_MACH_XIAOMI_GARNET
+		    || mi_get_panel_id(display->panel->mi_cfg.mi_panel_id) == N16_PANEL_PB
+		    || mi_get_panel_id(display->panel->mi_cfg.mi_panel_id) == N16_PANEL_PA
+#endif
+#ifdef CONFIG_MACH_XIAOMI_MARBLE
+		    || mi_get_panel_id(display->panel->mi_cfg.mi_panel_id) == M16T_PANEL_PA
+		    || mi_get_panel_id(display->panel->mi_cfg.mi_panel_id) == M16T_PANEL_PB
+#endif
+		) {
 			u8 *buf = NULL;
 
 			buf = (u8 *)msg->tx_buf;
@@ -828,7 +835,6 @@ static void dsi_display_set_cmd_tx_ctrl_flags(struct dsi_display *display,
 				flags |= DSI_CTRL_CMD_ASYNC_WAIT;
 			}
 		}
-#endif
 	}
 
 	cmd->ctrl_flags |= flags;
