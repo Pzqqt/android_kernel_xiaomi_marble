@@ -29,6 +29,8 @@
 #include <linux/kthread.h>
 #include <linux/freezer.h>
 #include <linux/kref.h>
+#include <linux/mutex.h>
+#include <linux/kernel.h>
 
 #include <linux/types.h>
 #include <linux/file.h>
@@ -75,7 +77,7 @@ struct acc_dev {
 	struct usb_function function;
 	struct usb_composite_dev *cdev;
 	spinlock_t lock;
-	struct acc_dev_ref *ref;
+	struct kref kref;
 
 	struct usb_ep *ep_in;
 	struct usb_ep *ep_out;
@@ -137,6 +139,12 @@ struct acc_dev {
 
 	/* list of dead HID devices to unregister */
 	struct list_head	dead_hid_list;
+
+	/* set by acc_cleanup(); no work may be scheduled afterwards */
+	bool cleanup;
+
+	/* set while dev->function is handed out by acc_alloc() */
+	bool func_allocated;
 };
 
 static struct usb_interface_descriptor acc_interface_desc = {
@@ -276,14 +284,9 @@ static struct usb_gadget_strings *acc_strings[] = {
 	NULL,
 };
 
-struct acc_dev_ref {
-	struct kref	kref;
-	struct acc_dev	*acc_dev;
-};
-
-static struct acc_dev_ref _acc_dev_ref = {
-	.kref = KREF_INIT(0),
-};
+static DEFINE_SPINLOCK(acc_dev_lock);
+static DEFINE_MUTEX(acc_setup_lock);
+static struct acc_dev *_acc_dev;
 
 struct acc_instance {
 	struct usb_function_instance func_inst;
@@ -292,37 +295,40 @@ struct acc_instance {
 
 static struct acc_dev *get_acc_dev(void)
 {
-	struct acc_dev_ref *ref = &_acc_dev_ref;
+	struct acc_dev *dev;
+	unsigned long flags;
 
-	return kref_get_unless_zero(&ref->kref) ? ref->acc_dev : NULL;
+	spin_lock_irqsave(&acc_dev_lock, flags);
+	dev = _acc_dev;
+	if (dev && !kref_get_unless_zero(&dev->kref))
+		dev = NULL;
+	spin_unlock_irqrestore(&acc_dev_lock, flags);
+	return dev;
 }
 
 static void __put_acc_dev(struct kref *kref)
 {
-	struct acc_dev_ref *ref = container_of(kref, struct acc_dev_ref, kref);
-	struct acc_dev *dev = ref->acc_dev;
+	struct acc_dev *dev = container_of(kref, struct acc_dev, kref);
 
-	/* Cancel any async work */
-	cancel_delayed_work_sync(&dev->start_work);
-	cancel_work_sync(&dev->getprotocol_work);
-	cancel_work_sync(&dev->sendstring_work);
-	cancel_work_sync(&dev->hid_work);
-
-	ref->acc_dev = NULL;
+	/* Must not sleep: completion handlers can drop the final reference. */
 	kfree(dev);
 }
 
 static void put_acc_dev(struct acc_dev *dev)
 {
-	struct acc_dev_ref *ref = dev->ref;
-
-	WARN_ON(ref->acc_dev != dev);
-	kref_put(&ref->kref, __put_acc_dev);
+	kref_put(&dev->kref, __put_acc_dev);
 }
 
 static inline struct acc_dev *func_to_dev(struct usb_function *f)
 {
 	return container_of(f, struct acc_dev, function);
+}
+
+/* The caller must hold dev->lock. */
+static void acc_schedule_hid_work(struct acc_dev *dev)
+{
+	if (!dev->cleanup)
+		schedule_work(&dev->hid_work);
 }
 
 static struct usb_request *acc_request_new(struct usb_ep *ep, int buffer_size)
@@ -459,6 +465,8 @@ static void acc_complete_set_string(struct usb_ep *ep, struct usb_request *req)
 		memcpy(string_dest, req->buf, length);
 		/* ensure zero termination */
 		string_dest[length] = 0;
+		if (!dev->cleanup)
+			schedule_work(&dev->sendstring_work);
 		spin_unlock_irqrestore(&dev->lock, flags);
 	} else {
 		pr_err("unknown accessory string index %d\n",
@@ -478,14 +486,17 @@ static void acc_complete_set_hid_report_desc(struct usb_ep *ep,
 			req->status);
 		return;
 	}
-
 	memcpy(hid->report_desc + hid->report_desc_offset, req->buf, length);
 	hid->report_desc_offset += length;
 	if (hid->report_desc_offset == hid->report_desc_len) {
+		unsigned long flags;
+
 		/* After we have received the entire report descriptor
 		 * we schedule work to initialize the HID device
 		 */
-		schedule_work(&dev->hid_work);
+		spin_lock_irqsave(&dev->lock, flags);
+		acc_schedule_hid_work(dev);
+		spin_unlock_irqrestore(&dev->lock, flags);
 	}
 }
 
@@ -585,6 +596,10 @@ static int acc_register_hid(struct acc_dev *dev, int id, int desc_length)
 		return -EINVAL;
 
 	spin_lock_irqsave(&dev->lock, flags);
+	if (dev->cleanup) {
+		spin_unlock_irqrestore(&dev->lock, flags);
+		return -ENODEV;
+	}
 	/* replace HID if one already exists with this ID */
 	hid = acc_hid_get(&dev->hid_list, id);
 	if (!hid)
@@ -599,10 +614,9 @@ static int acc_register_hid(struct acc_dev *dev, int id, int desc_length)
 	}
 
 	list_add(&hid->list, &dev->new_hid_list);
+	acc_schedule_hid_work(dev);
 	spin_unlock_irqrestore(&dev->lock, flags);
 
-	/* schedule work to register the HID device */
-	schedule_work(&dev->hid_work);
 	return 0;
 }
 
@@ -621,9 +635,8 @@ static int acc_unregister_hid(struct acc_dev *dev, int id)
 	}
 
 	list_move(&hid->list, &dev->dead_hid_list);
+	acc_schedule_hid_work(dev);
 	spin_unlock_irqrestore(&dev->lock, flags);
-
-	schedule_work(&dev->hid_work);
 	return 0;
 }
 
@@ -893,6 +906,7 @@ static long acc_ioctl(struct file *fp, unsigned code, unsigned long value)
 static int acc_open(struct inode *ip, struct file *fp)
 {
 	struct acc_dev *dev = get_acc_dev();
+	unsigned long flags;
 
 	if (!dev)
 		return -ENODEV;
@@ -902,7 +916,16 @@ static int acc_open(struct inode *ip, struct file *fp)
 		return -EBUSY;
 	}
 
+	spin_lock_irqsave(&dev->lock, flags);
+	if (dev->cleanup) {
+		spin_unlock_irqrestore(&dev->lock, flags);
+		WARN_ON(!atomic_xchg(&dev->open_excl, 0));
+		put_acc_dev(dev);
+		return -ENODEV;
+	}
 	dev->disconnected = 0;
+	spin_unlock_irqrestore(&dev->lock, flags);
+
 	fp->private_data = dev;
 	return 0;
 }
@@ -993,15 +1016,29 @@ int acc_ctrlrequest(struct usb_composite_dev *cdev,
 	if (!dev)
 		return -ENODEV;
 
+	spin_lock_irqsave(&dev->lock, flags);
+	if (dev->cleanup) {
+		spin_unlock_irqrestore(&dev->lock, flags);
+		put_acc_dev(dev);
+		return -ENODEV;
+	}
+	spin_unlock_irqrestore(&dev->lock, flags);
+
 	if (b_requestType == (USB_DIR_OUT | USB_TYPE_VENDOR)) {
 		if (b_request == ACCESSORY_START) {
+			spin_lock_irqsave(&dev->lock, flags);
+			if (dev->cleanup) {
+				spin_unlock_irqrestore(&dev->lock, flags);
+				value = -ENODEV;
+				goto err;
+			}
 			dev->start_requested = 1;
-			schedule_delayed_work(
-				&dev->start_work, msecs_to_jiffies(10));
+			schedule_delayed_work(&dev->start_work,
+					      msecs_to_jiffies(10));
+			spin_unlock_irqrestore(&dev->lock, flags);
 			value = 0;
 			cdev->req->complete = acc_complete_setup_noop;
 		} else if (b_request == ACCESSORY_SEND_STRING) {
-			schedule_work(&dev->sendstring_work);
 			dev->string_index = w_index;
 			cdev->gadget->ep0->driver_data = dev;
 			cdev->req->complete = acc_complete_set_string;
@@ -1048,7 +1085,14 @@ int acc_ctrlrequest(struct usb_composite_dev *cdev,
 		}
 	} else if (b_requestType == (USB_DIR_IN | USB_TYPE_VENDOR)) {
 		if (b_request == ACCESSORY_GET_PROTOCOL) {
+			spin_lock_irqsave(&dev->lock, flags);
+			if (dev->cleanup) {
+				spin_unlock_irqrestore(&dev->lock, flags);
+				value = -ENODEV;
+				goto err;
+			}
 			schedule_work(&dev->getprotocol_work);
+			spin_unlock_irqrestore(&dev->lock, flags);
 			*((u16 *)cdev->req->buf) = PROTOCOL_VERSION;
 			value = sizeof(u16);
 			cdev->req->complete = acc_complete_setup_noop;
@@ -1111,6 +1155,7 @@ __acc_function_bind(struct usb_configuration *c,
 {
 	struct usb_composite_dev *cdev = c->cdev;
 	struct acc_dev	*dev = func_to_dev(f);
+	unsigned long		flags;
 	int			id;
 	int			ret;
 
@@ -1130,7 +1175,9 @@ __acc_function_bind(struct usb_configuration *c,
 	if (ret)
 		return ret;
 
+	spin_lock_irqsave(&dev->lock, flags);
 	dev->start_requested = 0;
+	spin_unlock_irqrestore(&dev->lock, flags);
 
 	/* allocate interface ID(s) */
 	id = usb_interface_id(c, f);
@@ -1192,9 +1239,8 @@ kill_all_hid_devices(struct acc_dev *dev)
 		list_del(&hid->list);
 		list_add(&hid->list, &dev->dead_hid_list);
 	}
+	acc_schedule_hid_work(dev);
 	spin_unlock_irqrestore(&dev->lock, flags);
-
-	schedule_work(&dev->hid_work);
 }
 
 static void
@@ -1279,18 +1325,29 @@ static void acc_hid_delete(struct acc_hid_dev *hid)
 	kfree(hid);
 }
 
+/* Unregister and free HID devices that are on a private list. */
+static void acc_hid_reap(struct list_head *dead_list)
+{
+	struct acc_hid_dev *hid, *temp;
+
+	list_for_each_entry_safe(hid, temp, dead_list, list) {
+		list_del(&hid->list);
+		if (hid->hid)
+			hid_destroy_device(hid->hid);
+		acc_hid_delete(hid);
+	}
+}
+
 static void acc_hid_work(struct work_struct *data)
 {
-	struct acc_dev *dev = get_acc_dev();
+	struct acc_dev *dev = container_of(data, struct acc_dev, hid_work);
 	struct list_head	*entry, *temp;
 	struct acc_hid_dev *hid;
 	struct list_head	new_list, dead_list;
 	unsigned long flags;
 
-	if (!dev)
-		return;
-
 	INIT_LIST_HEAD(&new_list);
+	INIT_LIST_HEAD(&dead_list);
 
 	spin_lock_irqsave(&dev->lock, flags);
 
@@ -1301,16 +1358,7 @@ static void acc_hid_work(struct work_struct *data)
 			list_move(&hid->list, &new_list);
 	}
 
-	if (list_empty(&dev->dead_hid_list)) {
-		INIT_LIST_HEAD(&dead_list);
-	} else {
-		/* move all of dev->dead_hid_list to dead_list */
-		dead_list.prev = dev->dead_hid_list.prev;
-		dead_list.next = dev->dead_hid_list.next;
-		dead_list.next->prev = &dead_list;
-		dead_list.prev->next = &dead_list;
-		INIT_LIST_HEAD(&dev->dead_hid_list);
-	}
+	list_splice_init(&dev->dead_hid_list, &dead_list);
 
 	spin_unlock_irqrestore(&dev->lock, flags);
 
@@ -1328,15 +1376,7 @@ static void acc_hid_work(struct work_struct *data)
 	}
 
 	/* remove dead HID devices */
-	list_for_each_safe(entry, temp, &dead_list) {
-		hid = list_entry(entry, struct acc_hid_dev, list);
-		list_del(&hid->list);
-		if (hid->hid)
-			hid_destroy_device(hid->hid);
-		acc_hid_delete(hid);
-	}
-
-	put_acc_dev(dev);
+	acc_hid_reap(&dead_list);
 }
 
 static int acc_function_set_alt(struct usb_function *f,
@@ -1393,17 +1433,23 @@ static void acc_function_disable(struct usb_function *f)
 
 static int acc_setup(void)
 {
-	struct acc_dev_ref *ref = &_acc_dev_ref;
 	struct acc_dev *dev;
+	unsigned long flags;
 	int ret;
 
-	if (kref_read(&ref->kref))
-		return -EBUSY;
+	mutex_lock(&acc_setup_lock);
+	if (_acc_dev) {
+		ret = -EBUSY;
+		goto err_unlock;
+	}
 
 	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
-	if (!dev)
-		return -ENOMEM;
+	if (!dev) {
+		ret = -ENOMEM;
+		goto err_unlock;
+	}
 
+	kref_init(&dev->kref);
 	spin_lock_init(&dev->lock);
 	init_waitqueue_head(&dev->read_wq);
 	init_waitqueue_head(&dev->write_wq);
@@ -1417,24 +1463,23 @@ static int acc_setup(void)
 	INIT_WORK(&dev->getprotocol_work, acc_getprotocol_work);
 	INIT_WORK(&dev->sendstring_work, acc_sendstring_work);
 
-	dev->ref = ref;
-	if (cmpxchg_relaxed(&ref->acc_dev, NULL, dev)) {
-		ret = -EBUSY;
-		goto err_free_dev;
-	}
-
+	/* misc_deregister() does not reset minor back to MISC_DYNAMIC_MINOR */
+	acc_device.minor = MISC_DYNAMIC_MINOR;
 	ret = misc_register(&acc_device);
 	if (ret)
-		goto err_zap_ptr;
+		goto err_free_dev;
 
-	kref_init(&ref->kref);
+	spin_lock_irqsave(&acc_dev_lock, flags);
+	_acc_dev = dev;
+	spin_unlock_irqrestore(&acc_dev_lock, flags);
+	mutex_unlock(&acc_setup_lock);
 	return 0;
 
-err_zap_ptr:
-	ref->acc_dev = NULL;
 err_free_dev:
 	kfree(dev);
 	pr_err("USB accessory gadget driver failed to initialize\n");
+err_unlock:
+	mutex_unlock(&acc_setup_lock);
 	return ret;
 }
 
@@ -1453,10 +1498,41 @@ EXPORT_SYMBOL_GPL(acc_disconnect);
 
 static void acc_cleanup(void)
 {
-	struct acc_dev *dev = get_acc_dev();
+	struct acc_dev *dev;
+	unsigned long flags;
+	LIST_HEAD(dead_list);
+
+	mutex_lock(&acc_setup_lock);
+	spin_lock_irqsave(&acc_dev_lock, flags);
+	dev = _acc_dev;
+	_acc_dev = NULL;
+	spin_unlock_irqrestore(&acc_dev_lock, flags);
+	if (!dev) {
+		mutex_unlock(&acc_setup_lock);
+		return;
+	}
+
+	spin_lock_irqsave(&dev->lock, flags);
+	dev->cleanup = true;
+	spin_unlock_irqrestore(&dev->lock, flags);
+	wake_up(&dev->read_wq);
+	wake_up(&dev->write_wq);
+
+	cancel_delayed_work_sync(&dev->start_work);
+	cancel_work_sync(&dev->getprotocol_work);
+	cancel_work_sync(&dev->sendstring_work);
+	cancel_work_sync(&dev->hid_work);
+
+	/* Reap HID devices before deregistering their parent misc device. */
+	spin_lock_irqsave(&dev->lock, flags);
+	list_splice_init(&dev->hid_list, &dead_list);
+	list_splice_init(&dev->new_hid_list, &dead_list);
+	list_splice_init(&dev->dead_hid_list, &dead_list);
+	spin_unlock_irqrestore(&dev->lock, flags);
+	acc_hid_reap(&dead_list);
 
 	misc_deregister(&acc_device);
-	put_acc_dev(dev);
+	mutex_unlock(&acc_setup_lock);
 	put_acc_dev(dev); /* Pairs with kref_init() in acc_setup() */
 }
 static struct acc_instance *to_acc_instance(struct config_item *item)
@@ -1501,6 +1577,7 @@ static int acc_set_inst_name(struct usb_function_instance *fi, const char *name)
 		return -ENOMEM;
 
 	fi_acc = to_fi_acc(fi);
+	kfree(fi_acc->name);
 	fi_acc->name = ptr;
 	return 0;
 }
@@ -1512,6 +1589,7 @@ static void acc_free_inst(struct usb_function_instance *fi)
 	fi_acc = to_fi_acc(fi);
 	kfree(fi_acc->name);
 	acc_cleanup();
+	kfree(fi_acc);
 }
 
 static struct usb_function_instance *acc_alloc_inst(void)
@@ -1539,6 +1617,11 @@ static struct usb_function_instance *acc_alloc_inst(void)
 static void acc_free(struct usb_function *f)
 {
 	struct acc_dev *dev = func_to_dev(f);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev->lock, flags);
+	dev->func_allocated = false;
+	spin_unlock_irqrestore(&dev->lock, flags);
 
 	put_acc_dev(dev);
 }
@@ -1554,7 +1637,27 @@ int acc_ctrlrequest_configfs(struct usb_function *f,
 static struct usb_function *acc_alloc(struct usb_function_instance *fi)
 {
 	struct acc_dev *dev = get_acc_dev();
+	unsigned long flags;
 
+	if (!dev)
+		return ERR_PTR(-ENODEV);
+
+	/* dev->function is a singleton and can only be handed out once */
+	spin_lock_irqsave(&dev->lock, flags);
+	if (dev->cleanup) {
+		spin_unlock_irqrestore(&dev->lock, flags);
+		put_acc_dev(dev);
+		return ERR_PTR(-ENODEV);
+	}
+	if (dev->func_allocated) {
+		spin_unlock_irqrestore(&dev->lock, flags);
+		put_acc_dev(dev);
+		return ERR_PTR(-EBUSY);
+	}
+	dev->func_allocated = true;
+	spin_unlock_irqrestore(&dev->lock, flags);
+
+	memset(&dev->function, 0, sizeof(dev->function));
 	dev->function.name = "accessory";
 	dev->function.strings = acc_strings,
 	dev->function.fs_descriptors = fs_acc_descs;
