@@ -1541,6 +1541,9 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
 	otg_desc[0] = NULL;
 	purge_configs_funcs(gi);
 	composite_dev_cleanup(cdev);
+#ifdef CONFIG_USB_CONFIGFS_F_ACC
+	acc_ep0_unbind(cdev);
+#endif
 	usb_ep_autoconfig_reset(cdev->gadget);
 	spin_lock_irqsave(&gi->spinlock, flags);
 	cdev->gadget = NULL;

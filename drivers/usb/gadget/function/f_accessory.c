@@ -27,6 +27,7 @@
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/kthread.h>
+#include <linux/atomic.h>
 #include <linux/freezer.h>
 #include <linux/kref.h>
 #include <linux/mutex.h>
@@ -63,6 +64,8 @@ struct acc_hid_dev {
 	struct list_head	list;
 	struct hid_device *hid;
 	struct acc_dev *dev;
+	/* monotonic non-zero lookup token */
+	u64 token;
 	/* accessory defined ID */
 	int id;
 	/* HID report descriptor */
@@ -71,6 +74,14 @@ struct acc_hid_dev {
 	int report_desc_len;
 	/* number of bytes of report_desc we have received so far */
 	int report_desc_offset;
+};
+
+enum acc_ep0_op {
+	ACC_EP0_NONE = 0,
+	ACC_EP0_GET_PROTOCOL,
+	ACC_EP0_STRING,
+	ACC_EP0_HID_DESC,
+	ACC_EP0_HID_EVENT,
 };
 
 struct acc_dev {
@@ -101,8 +112,21 @@ struct acc_dev {
 	char uri[ACC_STRING_SIZE];
 	char serial[ACC_STRING_SIZE];
 
-	/* for acc_complete_set_string */
-	int string_index;
+	/* active ep0 control transfer metadata, protected by lock */
+	struct {
+		struct usb_request *req;
+		enum acc_ep0_op op;
+		u64 val;
+	} ep0_ctx;
+
+	/*
+	 * Monotonic ep0 arming generation and owning cdev/req for locking
+	 * ep0 completions, protected by lock. Avoids trusting lockless reads
+	 * of shared req->context when other functions overwrite it.
+	 */
+	u64 ep0_gen;
+	struct usb_composite_dev *ep0_cdev;
+	struct usb_request *ep0_req;
 
 	/* set to 1 if we have a pending start request */
 	int start_requested;
@@ -424,94 +448,298 @@ static void acc_complete_out(struct usb_ep *ep, struct usb_request *req)
 	put_acc_dev(dev);
 }
 
+static void acc_complete_setup_noop(struct usb_ep *ep, struct usb_request *req);
+
+/*
+ * Disarm shared cdev->req so stale accessory handlers never re-fire.
+ * The caller must hold cdev->lock when cdev is non-NULL.
+ */
+static void acc_ep0_disarm_locked(struct usb_composite_dev *cdev,
+				  struct usb_request *req)
+{
+	req->length = 0;
+	WRITE_ONCE(req->context, NULL);
+	/* Pairs with smp_load_acquire(&req->complete) in ep0 completions. */
+	smp_store_release(&req->complete, acc_complete_setup_noop);
+	if (cdev && cdev->req == req)
+		cdev->setup_pending = false;
+}
+
+/* Look up the cdev that armed req without reading req->context locklessly. */
+static struct usb_composite_dev *acc_ep0_lookup_cdev(struct acc_dev *dev,
+						     struct usb_request *req)
+{
+	struct usb_composite_dev *cdev;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev->lock, flags);
+	cdev = (dev->ep0_req == req) ? dev->ep0_cdev : NULL;
+	spin_unlock_irqrestore(&dev->lock, flags);
+	return cdev;
+}
+
+/* The caller must hold dev->lock. */
+static bool acc_ep0_take_ctx(struct acc_dev *dev, struct usb_request *req,
+			     enum acc_ep0_op op, u64 *val)
+{
+	if (dev->ep0_ctx.req != req || dev->ep0_ctx.op != op)
+		return false;
+	if (val)
+		*val = dev->ep0_ctx.val;
+	dev->ep0_ctx.req = NULL;
+	dev->ep0_ctx.op = ACC_EP0_NONE;
+	return true;
+}
+
+static atomic64_t acc_next_hid_token;
+
+static u64 acc_alloc_hid_token(void)
+{
+	u64 token;
+
+	do {
+		token = (u64)atomic64_inc_return(&acc_next_hid_token);
+	} while (!token);
+
+	return token;
+}
+
+/* The caller must hold dev->lock. */
+static struct acc_hid_dev *acc_hid_from_token(struct list_head *list,
+					      u64 token)
+{
+	struct acc_hid_dev *hid;
+
+	if (!token)
+		return NULL;
+
+	list_for_each_entry(hid, list, list) {
+		if (hid->token == token)
+			return hid;
+	}
+	return NULL;
+}
+
+static char *acc_string_dest(struct acc_dev *dev, u64 index)
+{
+	switch (index) {
+	case ACCESSORY_STRING_MANUFACTURER:
+		return dev->manufacturer;
+	case ACCESSORY_STRING_MODEL:
+		return dev->model;
+	case ACCESSORY_STRING_DESCRIPTION:
+		return dev->description;
+	case ACCESSORY_STRING_VERSION:
+		return dev->version;
+	case ACCESSORY_STRING_URI:
+		return dev->uri;
+	case ACCESSORY_STRING_SERIAL:
+		return dev->serial;
+	default:
+		return NULL;
+	}
+}
+
 static void acc_complete_set_string(struct usb_ep *ep, struct usb_request *req)
 {
-	struct acc_dev	*dev = ep->driver_data;
+	struct usb_composite_dev *cdev;
+	int status = 0;
+	unsigned int req_len, length;
+	u64 string_index = 0;
+	struct acc_dev *dev;
 	char *string_dest = NULL;
-	int length = req->actual;
+	bool bad_index = false;
+	bool disarm = true;
+	unsigned long cdev_flags;
 
-	if (req->status != 0) {
-		pr_err("acc_complete_set_string, err %d\n", req->status);
+	/* Pairs with smp_store_release(&req->complete, ...) on arm/disarm. */
+	if (smp_load_acquire(&req->complete) != acc_complete_set_string)
+		return;
+
+	dev = get_acc_dev();
+	if (!dev)
+		return;
+
+	cdev = acc_ep0_lookup_cdev(dev, req);
+	if (!cdev) {
+		put_acc_dev(dev);
 		return;
 	}
 
-	switch (dev->string_index) {
-	case ACCESSORY_STRING_MANUFACTURER:
-		string_dest = dev->manufacturer;
-		break;
-	case ACCESSORY_STRING_MODEL:
-		string_dest = dev->model;
-		break;
-	case ACCESSORY_STRING_DESCRIPTION:
-		string_dest = dev->description;
-		break;
-	case ACCESSORY_STRING_VERSION:
-		string_dest = dev->version;
-		break;
-	case ACCESSORY_STRING_URI:
-		string_dest = dev->uri;
-		break;
-	case ACCESSORY_STRING_SERIAL:
-		string_dest = dev->serial;
-		break;
+	spin_lock_irqsave(&cdev->lock, cdev_flags);
+	if (cdev->req != req || req->complete != acc_complete_set_string ||
+	    req->context != cdev || req->status == -EINPROGRESS) {
+		spin_unlock_irqrestore(&cdev->lock, cdev_flags);
+		put_acc_dev(dev);
+		return;
 	}
-	if (string_dest) {
-		unsigned long flags;
+	status = req->status;
+	req_len = req->length;
+	length = req->actual;
+	spin_lock(&dev->lock);
+	if (acc_ep0_take_ctx(dev, req, ACC_EP0_STRING, &string_index) &&
+	    status == 0 && length && length <= req_len &&
+	    length <= USB_COMP_EP0_BUFSIZ) {
+		string_dest = acc_string_dest(dev, string_index);
+		if (string_dest) {
+			if (length >= ACC_STRING_SIZE)
+				length = ACC_STRING_SIZE - 1;
 
-		if (length >= ACC_STRING_SIZE)
-			length = ACC_STRING_SIZE - 1;
-
-		spin_lock_irqsave(&dev->lock, flags);
-		memcpy(string_dest, req->buf, length);
-		/* ensure zero termination */
-		string_dest[length] = 0;
-		if (!dev->cleanup)
-			schedule_work(&dev->sendstring_work);
-		spin_unlock_irqrestore(&dev->lock, flags);
-	} else {
-		pr_err("unknown accessory string index %d\n",
-			dev->string_index);
+			memcpy(string_dest, req->buf, length);
+			/* ensure zero termination */
+			string_dest[length] = 0;
+			if (!dev->cleanup)
+				schedule_work(&dev->sendstring_work);
+		} else {
+			bad_index = true;
+		}
 	}
+	if (dev->ep0_ctx.req == req) {
+		disarm = false;
+	} else if (dev->ep0_req == req && dev->ep0_cdev == cdev) {
+		dev->ep0_cdev = NULL;
+		dev->ep0_req = NULL;
+	}
+	spin_unlock(&dev->lock);
+	if (disarm)
+		acc_ep0_disarm_locked(cdev, req);
+	spin_unlock_irqrestore(&cdev->lock, cdev_flags);
+
+	if (status != 0)
+		pr_err_ratelimited("%s, err %d\n", __func__, status);
+	if (bad_index)
+		pr_err_ratelimited("unknown accessory string index %llu\n",
+				   string_index);
+	put_acc_dev(dev);
 }
 
 static void acc_complete_set_hid_report_desc(struct usb_ep *ep,
 		struct usb_request *req)
 {
-	struct acc_hid_dev *hid = req->context;
-	struct acc_dev *dev = hid->dev;
-	int length = req->actual;
+	struct usb_composite_dev *cdev;
+	int status = 0;
+	unsigned int req_len, length;
+	u64 token;
+	struct acc_hid_dev *hid;
+	struct acc_dev *dev;
+	bool disarm = true;
+	unsigned long cdev_flags;
 
-	if (req->status != 0) {
-		pr_err("acc_complete_set_hid_report_desc, err %d\n",
-			req->status);
+	/* Pairs with smp_store_release(&req->complete, ...) on arm/disarm. */
+	if (smp_load_acquire(&req->complete) != acc_complete_set_hid_report_desc)
+		return;
+
+	dev = get_acc_dev();
+	if (!dev)
+		return;
+
+	cdev = acc_ep0_lookup_cdev(dev, req);
+	if (!cdev) {
+		put_acc_dev(dev);
 		return;
 	}
-	memcpy(hid->report_desc + hid->report_desc_offset, req->buf, length);
-	hid->report_desc_offset += length;
-	if (hid->report_desc_offset == hid->report_desc_len) {
-		unsigned long flags;
 
-		/* After we have received the entire report descriptor
-		 * we schedule work to initialize the HID device
-		 */
-		spin_lock_irqsave(&dev->lock, flags);
-		acc_schedule_hid_work(dev);
-		spin_unlock_irqrestore(&dev->lock, flags);
+	spin_lock_irqsave(&cdev->lock, cdev_flags);
+	if (cdev->req != req ||
+	    req->complete != acc_complete_set_hid_report_desc ||
+	    req->context != cdev || req->status == -EINPROGRESS) {
+		spin_unlock_irqrestore(&cdev->lock, cdev_flags);
+		put_acc_dev(dev);
+		return;
 	}
+	status = req->status;
+	req_len = req->length;
+	length = req->actual;
+	spin_lock(&dev->lock);
+	if (acc_ep0_take_ctx(dev, req, ACC_EP0_HID_DESC, &token) &&
+	    status == 0 && length && length <= req_len &&
+	    length <= USB_COMP_EP0_BUFSIZ) {
+		hid = acc_hid_from_token(&dev->new_hid_list, token);
+		if (hid && hid->report_desc_offset >= 0 &&
+		    hid->report_desc_offset <= hid->report_desc_len &&
+		    length <= hid->report_desc_len - hid->report_desc_offset) {
+			memcpy(hid->report_desc + hid->report_desc_offset,
+			       req->buf, length);
+			hid->report_desc_offset += length;
+			if (hid->report_desc_offset == hid->report_desc_len)
+				acc_schedule_hid_work(dev);
+		}
+	}
+	if (dev->ep0_ctx.req == req) {
+		disarm = false;
+	} else if (dev->ep0_req == req && dev->ep0_cdev == cdev) {
+		dev->ep0_cdev = NULL;
+		dev->ep0_req = NULL;
+	}
+	spin_unlock(&dev->lock);
+	if (disarm)
+		acc_ep0_disarm_locked(cdev, req);
+	spin_unlock_irqrestore(&cdev->lock, cdev_flags);
+
+	if (status != 0)
+		pr_err_ratelimited("%s, err %d\n", __func__, status);
+	put_acc_dev(dev);
 }
 
 static void acc_complete_send_hid_event(struct usb_ep *ep,
 		struct usb_request *req)
 {
-	struct acc_hid_dev *hid = req->context;
-	int length = req->actual;
+	struct usb_composite_dev *cdev;
+	int status = 0;
+	unsigned int req_len, length = 0;
+	u64 token;
+	struct acc_hid_dev *hid;
+	struct acc_dev *dev;
+	bool disarm = true;
+	unsigned long cdev_flags;
 
-	if (req->status != 0) {
-		pr_err("acc_complete_send_hid_event, err %d\n", req->status);
+	/* Pairs with smp_store_release(&req->complete, ...) on arm/disarm. */
+	if (smp_load_acquire(&req->complete) != acc_complete_send_hid_event)
+		return;
+
+	dev = get_acc_dev();
+	if (!dev)
+		return;
+
+	cdev = acc_ep0_lookup_cdev(dev, req);
+	if (!cdev) {
+		put_acc_dev(dev);
 		return;
 	}
 
-	__hid_report_raw_event(hid->hid, HID_INPUT_REPORT, req->buf, length, length, 1);
+	spin_lock_irqsave(&cdev->lock, cdev_flags);
+	if (cdev->req != req || req->complete != acc_complete_send_hid_event ||
+	    req->context != cdev || req->status == -EINPROGRESS) {
+		spin_unlock_irqrestore(&cdev->lock, cdev_flags);
+		put_acc_dev(dev);
+		return;
+	}
+	status = req->status;
+	req_len = req->length;
+	length = req->actual;
+	spin_lock(&dev->lock);
+	if (acc_ep0_take_ctx(dev, req, ACC_EP0_HID_EVENT, &token) &&
+	    !dev->cleanup && status == 0 && length && length <= req_len &&
+	    length <= USB_COMP_EP0_BUFSIZ) {
+		hid = acc_hid_from_token(&dev->hid_list, token);
+		if (hid && hid->hid)
+			__hid_report_raw_event(hid->hid, HID_INPUT_REPORT,
+					       req->buf, length, length, 1);
+	}
+	if (dev->ep0_ctx.req == req) {
+		disarm = false;
+	} else if (dev->ep0_req == req && dev->ep0_cdev == cdev) {
+		dev->ep0_cdev = NULL;
+		dev->ep0_req = NULL;
+	}
+	spin_unlock(&dev->lock);
+	if (disarm)
+		acc_ep0_disarm_locked(cdev, req);
+	spin_unlock_irqrestore(&cdev->lock, cdev_flags);
+
+	if (status != 0)
+		pr_err_ratelimited("%s, err %d\n", __func__, status);
+	put_acc_dev(dev);
 }
 
 static int acc_hid_parse(struct hid_device *hid)
@@ -569,6 +797,7 @@ static struct acc_hid_dev *acc_hid_new(struct acc_dev *dev,
 		return NULL;
 	}
 	hdev->dev = dev;
+	hdev->token = acc_alloc_hid_token();
 	hdev->id = id;
 	hdev->report_desc_len = desc_len;
 
@@ -586,20 +815,15 @@ static struct acc_hid_dev *acc_hid_get(struct list_head *list, int id)
 	return NULL;
 }
 
-static int acc_register_hid(struct acc_dev *dev, int id, int desc_length)
+/* The caller must hold dev->lock. */
+static int acc_register_hid_locked(struct acc_dev *dev, int id, int desc_length)
 {
 	struct acc_hid_dev *hid;
-	unsigned long flags;
 
 	/* report descriptor length must be > 0 */
 	if (desc_length <= 0)
 		return -EINVAL;
 
-	spin_lock_irqsave(&dev->lock, flags);
-	if (dev->cleanup) {
-		spin_unlock_irqrestore(&dev->lock, flags);
-		return -ENODEV;
-	}
 	/* replace HID if one already exists with this ID */
 	hid = acc_hid_get(&dev->hid_list, id);
 	if (!hid)
@@ -608,35 +832,28 @@ static int acc_register_hid(struct acc_dev *dev, int id, int desc_length)
 		list_move(&hid->list, &dev->dead_hid_list);
 
 	hid = acc_hid_new(dev, id, desc_length);
-	if (!hid) {
-		spin_unlock_irqrestore(&dev->lock, flags);
+	if (!hid)
 		return -ENOMEM;
-	}
 
 	list_add(&hid->list, &dev->new_hid_list);
 	acc_schedule_hid_work(dev);
-	spin_unlock_irqrestore(&dev->lock, flags);
 
 	return 0;
 }
 
-static int acc_unregister_hid(struct acc_dev *dev, int id)
+/* The caller must hold dev->lock. */
+static int acc_unregister_hid_locked(struct acc_dev *dev, int id)
 {
 	struct acc_hid_dev *hid;
-	unsigned long flags;
 
-	spin_lock_irqsave(&dev->lock, flags);
 	hid = acc_hid_get(&dev->hid_list, id);
 	if (!hid)
 		hid = acc_hid_get(&dev->new_hid_list, id);
-	if (!hid) {
-		spin_unlock_irqrestore(&dev->lock, flags);
+	if (!hid)
 		return -EINVAL;
-	}
 
 	list_move(&hid->list, &dev->dead_hid_list);
 	acc_schedule_hid_work(dev);
-	spin_unlock_irqrestore(&dev->lock, flags);
 	return 0;
 }
 
@@ -987,28 +1204,129 @@ static struct hid_driver acc_hid_driver = {
 	.probe = acc_hid_probe,
 };
 
+/*
+ * True no-op completion for 0-length status stages and disarmed requests:
+ * must not acquire cdev->lock (usb_composite_setup_continue()/cdns3) and
+ * must not locklessly dereference req->context (other gadget functions can
+ * overwrite shared cdev->req->context with non-cdev pointers without barriers).
+ */
 static void acc_complete_setup_noop(struct usb_ep *ep, struct usb_request *req)
 {
-	/*
-	 * Default no-op function when nothing needs to be done for the
-	 * setup request
-	 */
+}
+
+static void acc_complete_get_protocol(struct usb_ep *ep,
+				      struct usb_request *req)
+{
+	struct usb_composite_dev *cdev;
+	struct acc_dev *dev;
+	bool disarm = true;
+	unsigned long cdev_flags;
+
+	/* Pairs with smp_store_release(&req->complete, ...) on arm/disarm. */
+	if (smp_load_acquire(&req->complete) != acc_complete_get_protocol)
+		return;
+
+	dev = get_acc_dev();
+	if (!dev)
+		return;
+
+	cdev = acc_ep0_lookup_cdev(dev, req);
+	if (!cdev) {
+		put_acc_dev(dev);
+		return;
+	}
+
+	spin_lock_irqsave(&cdev->lock, cdev_flags);
+	if (cdev->req != req || req->complete != acc_complete_get_protocol ||
+	    req->context != cdev || req->status == -EINPROGRESS) {
+		spin_unlock_irqrestore(&cdev->lock, cdev_flags);
+		put_acc_dev(dev);
+		return;
+	}
+	spin_lock(&dev->lock);
+	acc_ep0_take_ctx(dev, req, ACC_EP0_GET_PROTOCOL, NULL);
+	if (dev->ep0_ctx.req == req) {
+		disarm = false;
+	} else if (dev->ep0_req == req && dev->ep0_cdev == cdev) {
+		dev->ep0_cdev = NULL;
+		dev->ep0_req = NULL;
+	}
+	spin_unlock(&dev->lock);
+	if (disarm)
+		acc_ep0_disarm_locked(cdev, req);
+	spin_unlock_irqrestore(&cdev->lock, cdev_flags);
+	put_acc_dev(dev);
+}
+
+static bool acc_ep0_is_data_complete(void (*complete)(struct usb_ep *ep,
+						      struct usb_request *req))
+{
+	return complete == acc_complete_get_protocol ||
+	       complete == acc_complete_set_string ||
+	       complete == acc_complete_set_hid_report_desc ||
+	       complete == acc_complete_send_hid_event;
+}
+
+static bool acc_is_vendor_request(const struct usb_ctrlrequest *ctrl)
+{
+	if (ctrl->bRequestType == (USB_DIR_OUT | USB_TYPE_VENDOR)) {
+		switch (ctrl->bRequest) {
+		case ACCESSORY_START:
+		case ACCESSORY_SEND_STRING:
+		case ACCESSORY_SET_AUDIO_MODE:
+		case ACCESSORY_REGISTER_HID:
+		case ACCESSORY_UNREGISTER_HID:
+		case ACCESSORY_SET_HID_REPORT_DESC:
+		case ACCESSORY_SEND_HID_EVENT:
+			return true;
+		}
+	} else if (ctrl->bRequestType == (USB_DIR_IN | USB_TYPE_VENDOR) &&
+		   ctrl->bRequest == ACCESSORY_GET_PROTOCOL) {
+		return true;
+	}
+	return false;
 }
 
 int acc_ctrlrequest(struct usb_composite_dev *cdev,
 				const struct usb_ctrlrequest *ctrl)
 {
-	struct acc_dev	*dev = get_acc_dev();
-	int	value = -EOPNOTSUPP;
+	struct acc_dev *dev;
+	struct usb_request *req;
+	void (*complete)(struct usb_ep *ep, struct usb_request *req) =
+		acc_complete_setup_noop;
+	enum acc_ep0_op op = ACC_EP0_NONE;
+	u64 op_val = 0;
+	u64 gen;
+	int value = -EOPNOTSUPP;
 	struct acc_hid_dev *hid;
 	int offset;
 	u8 b_requestType = ctrl->bRequestType;
 	u8 b_request = ctrl->bRequest;
-	u16	w_index = le16_to_cpu(ctrl->wIndex);
-	u16	w_value = le16_to_cpu(ctrl->wValue);
-	u16	w_length = le16_to_cpu(ctrl->wLength);
+	u16 w_index = le16_to_cpu(ctrl->wIndex);
+	u16 w_value = le16_to_cpu(ctrl->wValue);
+	u16 w_length = le16_to_cpu(ctrl->wLength);
 	unsigned long flags;
 
+	if (!cdev || !cdev->gadget || !cdev->gadget->ep0 ||
+	    !cdev->req || !cdev->req->buf)
+		return -EINVAL;
+
+	if (!acc_is_vendor_request(ctrl)) {
+		VDBG(cdev,
+		     "unknown class-specific control req %02x.%02x v%04x i%04x l%u\n",
+		     ctrl->bRequestType, ctrl->bRequest,
+		     w_value, w_index, w_length);
+		return -EOPNOTSUPP;
+	}
+
+	if (w_length > USB_COMP_EP0_BUFSIZ) {
+		if (ctrl->bRequestType & USB_DIR_IN)
+			w_length = USB_COMP_EP0_BUFSIZ;
+		else
+			return -EINVAL;
+	}
+
+	dev = get_acc_dev();
 	/*
 	 * If instance is not created which is the case in power off charging
 	 * mode, dev will be NULL. Hence return error if it is the case.
@@ -1016,86 +1334,134 @@ int acc_ctrlrequest(struct usb_composite_dev *cdev,
 	if (!dev)
 		return -ENODEV;
 
-	spin_lock_irqsave(&dev->lock, flags);
-	if (dev->cleanup) {
-		spin_unlock_irqrestore(&dev->lock, flags);
+	/*
+	 * Serialize AOA ep0 admission, command updates, and cdev->req arming
+	 * under cdev->lock -> dev->lock. Do not reject on cdev->setup_pending
+	 * alone, because composite_ep0_queue() can leave it stuck true on UDCs
+	 * that complete synchronously or skip delayed-status giveback.
+	 */
+	spin_lock_irqsave(&cdev->lock, flags);
+	if (cdev->delayed_status) {
+		spin_unlock_irqrestore(&cdev->lock, flags);
 		put_acc_dev(dev);
-		return -ENODEV;
+		return -EBUSY;
 	}
-	spin_unlock_irqrestore(&dev->lock, flags);
+	spin_lock(&dev->lock);
+	if (dev->cleanup) {
+		value = -ENODEV;
+		goto err_unlock;
+	}
+	if (dev->ep0_ctx.req) {
+		if (dev->ep0_ctx.req == cdev->req &&
+		    !acc_ep0_is_data_complete(cdev->req->complete)) {
+			dev->ep0_ctx.req = NULL;
+			dev->ep0_ctx.op = ACC_EP0_NONE;
+		} else {
+			value = -EBUSY;
+			goto err_unlock;
+		}
+	}
+	/* Also reject if a prior AOA data-stage transfer is still in flight. */
+	if (acc_ep0_is_data_complete(cdev->req->complete) &&
+	    cdev->req->context == cdev &&
+	    cdev->req->status == -EINPROGRESS) {
+		value = -EBUSY;
+		goto err_unlock;
+	}
 
 	if (b_requestType == (USB_DIR_OUT | USB_TYPE_VENDOR)) {
 		if (b_request == ACCESSORY_START) {
-			spin_lock_irqsave(&dev->lock, flags);
-			if (dev->cleanup) {
-				spin_unlock_irqrestore(&dev->lock, flags);
-				value = -ENODEV;
-				goto err;
+			if (w_length != 0) {
+				value = -EINVAL;
+				goto err_unlock;
 			}
 			dev->start_requested = 1;
 			schedule_delayed_work(&dev->start_work,
 					      msecs_to_jiffies(10));
-			spin_unlock_irqrestore(&dev->lock, flags);
 			value = 0;
-			cdev->req->complete = acc_complete_setup_noop;
 		} else if (b_request == ACCESSORY_SEND_STRING) {
-			dev->string_index = w_index;
-			cdev->gadget->ep0->driver_data = dev;
-			cdev->req->complete = acc_complete_set_string;
+			char *string_dest = acc_string_dest(dev, w_index);
+
+			if (!string_dest) {
+				value = -EINVAL;
+				goto err_unlock;
+			}
+			if (w_length == 0) {
+				/*
+				 * Handle empty strings inline so a 0-length
+				 * status stage uses acc_complete_setup_noop()
+				 * and never acquires cdev->lock under UDCs
+				 * (such as cdns3) that hold their lock across
+				 * status-stage giveback.
+				 */
+				string_dest[0] = '\0';
+				schedule_work(&dev->sendstring_work);
+			} else {
+				op = ACC_EP0_STRING;
+				op_val = w_index;
+				complete = acc_complete_set_string;
+			}
 			value = w_length;
-		} else if (b_request == ACCESSORY_SET_AUDIO_MODE &&
-				w_index == 0 && w_length == 0) {
+		} else if (b_request == ACCESSORY_SET_AUDIO_MODE) {
+			if (w_index != 0 || w_length != 0) {
+				value = -EINVAL;
+				goto err_unlock;
+			}
 			dev->audio_mode = w_value;
-			cdev->req->complete = acc_complete_setup_noop;
 			value = 0;
 		} else if (b_request == ACCESSORY_REGISTER_HID) {
-			cdev->req->complete = acc_complete_setup_noop;
-			value = acc_register_hid(dev, w_value, w_index);
-		} else if (b_request == ACCESSORY_UNREGISTER_HID) {
-			cdev->req->complete = acc_complete_setup_noop;
-			value = acc_unregister_hid(dev, w_value);
-		} else if (b_request == ACCESSORY_SET_HID_REPORT_DESC) {
-			spin_lock_irqsave(&dev->lock, flags);
-			hid = acc_hid_get(&dev->new_hid_list, w_value);
-			spin_unlock_irqrestore(&dev->lock, flags);
-			if (!hid) {
+			if (w_length != 0) {
 				value = -EINVAL;
-				goto err;
+				goto err_unlock;
+			}
+			value = acc_register_hid_locked(dev, w_value, w_index);
+		} else if (b_request == ACCESSORY_UNREGISTER_HID) {
+			if (w_length != 0) {
+				value = -EINVAL;
+				goto err_unlock;
+			}
+			value = acc_unregister_hid_locked(dev, w_value);
+		} else if (b_request == ACCESSORY_SET_HID_REPORT_DESC) {
+			if (w_length == 0) {
+				value = -EINVAL;
+				goto err_unlock;
 			}
 			offset = w_index;
-			if (offset != hid->report_desc_offset
-				|| offset + w_length > hid->report_desc_len) {
+			hid = acc_hid_get(&dev->new_hid_list, w_value);
+			if (!hid || offset != hid->report_desc_offset ||
+			    offset + w_length > hid->report_desc_len) {
 				value = -EINVAL;
-				goto err;
+				goto err_unlock;
 			}
-			cdev->req->context = hid;
-			cdev->req->complete = acc_complete_set_hid_report_desc;
+			op = ACC_EP0_HID_DESC;
+			op_val = hid->token;
+			complete = acc_complete_set_hid_report_desc;
 			value = w_length;
 		} else if (b_request == ACCESSORY_SEND_HID_EVENT) {
-			spin_lock_irqsave(&dev->lock, flags);
+			if (w_length == 0) {
+				value = -EINVAL;
+				goto err_unlock;
+			}
 			hid = acc_hid_get(&dev->hid_list, w_value);
-			spin_unlock_irqrestore(&dev->lock, flags);
 			if (!hid) {
 				value = -EINVAL;
-				goto err;
+				goto err_unlock;
 			}
-			cdev->req->context = hid;
-			cdev->req->complete = acc_complete_send_hid_event;
+			op = ACC_EP0_HID_EVENT;
+			op_val = hid->token;
+			complete = acc_complete_send_hid_event;
 			value = w_length;
 		}
 	} else if (b_requestType == (USB_DIR_IN | USB_TYPE_VENDOR)) {
 		if (b_request == ACCESSORY_GET_PROTOCOL) {
-			spin_lock_irqsave(&dev->lock, flags);
-			if (dev->cleanup) {
-				spin_unlock_irqrestore(&dev->lock, flags);
-				value = -ENODEV;
-				goto err;
-			}
 			schedule_work(&dev->getprotocol_work);
-			spin_unlock_irqrestore(&dev->lock, flags);
-			*((u16 *)cdev->req->buf) = PROTOCOL_VERSION;
-			value = sizeof(u16);
-			cdev->req->complete = acc_complete_setup_noop;
+			*((__le16 *)cdev->req->buf) =
+				cpu_to_le16(PROTOCOL_VERSION);
+			value = min_t(u16, w_length, sizeof(u16));
+			if (value > 0) {
+				op = ACC_EP0_GET_PROTOCOL;
+				complete = acc_complete_get_protocol;
+			}
 			/* clear any string left over from a previous session */
 			memset(dev->manufacturer, 0, sizeof(dev->manufacturer));
 			memset(dev->model, 0, sizeof(dev->model));
@@ -1108,22 +1474,66 @@ int acc_ctrlrequest(struct usb_composite_dev *cdev,
 		}
 	}
 
-	if (value >= 0) {
-		cdev->req->zero = 0;
-		cdev->req->length = value;
-		value = usb_ep_queue(cdev->gadget->ep0, cdev->req, GFP_ATOMIC);
-		if (value < 0)
-			ERROR(cdev, "%s setup response queue error\n",
-				__func__);
-	}
+	if (value < 0)
+		goto err_unlock;
 
-err:
-	if (value == -EOPNOTSUPP)
-		VDBG(cdev,
-			"unknown class-specific control req "
-			"%02x.%02x v%04x i%04x l%u\n",
-			ctrl->bRequestType, ctrl->bRequest,
-			w_value, w_index, w_length);
+	req = cdev->req;
+	gen = ++dev->ep0_gen;
+	if (complete != acc_complete_setup_noop) {
+		dev->ep0_cdev = cdev;
+		dev->ep0_req = req;
+	} else if (dev->ep0_req == req) {
+		dev->ep0_cdev = NULL;
+		dev->ep0_req = NULL;
+	}
+	if (op != ACC_EP0_NONE) {
+		dev->ep0_ctx.req = req;
+		dev->ep0_ctx.op = op;
+		dev->ep0_ctx.val = op_val;
+	}
+	spin_unlock(&dev->lock);
+
+	WRITE_ONCE(req->context, cdev);
+	req->zero = 0;
+	req->length = value;
+	req->actual = 0;
+	req->status = -EINPROGRESS;
+	/* Pairs with smp_load_acquire(&req->complete) in ep0 completions. */
+	smp_store_release(&req->complete, complete);
+	cdev->gadget->ep0->driver_data = cdev;
+	cdev->setup_pending = true;
+	spin_unlock_irqrestore(&cdev->lock, flags);
+
+	value = usb_ep_queue(cdev->gadget->ep0, req, GFP_ATOMIC);
+	if (value < 0) {
+		bool disarm;
+
+		ERROR(cdev, "%s setup response queue error\n", __func__);
+		spin_lock_irqsave(&cdev->lock, flags);
+		spin_lock(&dev->lock);
+		disarm = (dev->ep0_gen == gen);
+		if (disarm) {
+			if (op != ACC_EP0_NONE && dev->ep0_ctx.req == req) {
+				dev->ep0_ctx.req = NULL;
+				dev->ep0_ctx.op = ACC_EP0_NONE;
+			}
+			if (dev->ep0_req == req && dev->ep0_cdev == cdev) {
+				dev->ep0_cdev = NULL;
+				dev->ep0_req = NULL;
+			}
+		}
+		spin_unlock(&dev->lock);
+		if (disarm && !cdev->delayed_status && cdev->req == req &&
+		    req->complete == complete && req->context == cdev)
+			acc_ep0_disarm_locked(cdev, req);
+		spin_unlock_irqrestore(&cdev->lock, flags);
+	}
+	put_acc_dev(dev);
+	return value;
+
+err_unlock:
+	spin_unlock(&dev->lock);
+	spin_unlock_irqrestore(&cdev->lock, flags);
 	put_acc_dev(dev);
 	return value;
 }
@@ -1132,19 +1542,6 @@ EXPORT_SYMBOL_GPL(acc_ctrlrequest);
 int acc_ctrlrequest_composite(struct usb_composite_dev *cdev,
 			      const struct usb_ctrlrequest *ctrl)
 {
-	u16 w_length = le16_to_cpu(ctrl->wLength);
-
-	if (w_length > USB_COMP_EP0_BUFSIZ) {
-		if (ctrl->bRequestType & USB_DIR_IN) {
-			/* Cast away the const, we are going to overwrite on purpose. */
-			__le16 *temp = (__le16 *)&ctrl->wLength;
-
-			*temp = cpu_to_le16(USB_COMP_EP0_BUFSIZ);
-			w_length = USB_COMP_EP0_BUFSIZ;
-		} else {
-			return -EINVAL;
-		}
-	}
 	return acc_ctrlrequest(cdev, ctrl);
 }
 EXPORT_SYMBOL_GPL(acc_ctrlrequest_composite);
@@ -1486,15 +1883,39 @@ err_unlock:
 void acc_disconnect(void)
 {
 	struct acc_dev *dev = get_acc_dev();
+	unsigned long flags;
 
 	if (!dev)
 		return;
+
+	spin_lock_irqsave(&dev->lock, flags);
+	dev->ep0_ctx.req = NULL;
+	dev->ep0_ctx.op = ACC_EP0_NONE;
+	spin_unlock_irqrestore(&dev->lock, flags);
 
 	/* unregister all HID devices if USB is disconnected */
 	kill_all_hid_devices(dev);
 	put_acc_dev(dev);
 }
 EXPORT_SYMBOL_GPL(acc_disconnect);
+
+void acc_ep0_unbind(struct usb_composite_dev *cdev)
+{
+	struct acc_dev *dev = get_acc_dev();
+	unsigned long flags;
+
+	if (!dev)
+		return;
+
+	spin_lock_irqsave(&dev->lock, flags);
+	if (dev->ep0_cdev == cdev) {
+		dev->ep0_cdev = NULL;
+		dev->ep0_req = NULL;
+	}
+	spin_unlock_irqrestore(&dev->lock, flags);
+	put_acc_dev(dev);
+}
+EXPORT_SYMBOL_GPL(acc_ep0_unbind);
 
 static void acc_cleanup(void)
 {
@@ -1626,12 +2047,13 @@ static void acc_free(struct usb_function *f)
 	put_acc_dev(dev);
 }
 
-int acc_ctrlrequest_configfs(struct usb_function *f,
-			const struct usb_ctrlrequest *ctrl) {
+static int acc_ctrlrequest_configfs(struct usb_function *f,
+				    const struct usb_ctrlrequest *ctrl)
+{
 	if (f->config != NULL && f->config->cdev != NULL)
 		return acc_ctrlrequest(f->config->cdev, ctrl);
 	else
-		return -1;
+		return -ENODEV;
 }
 
 static struct usb_function *acc_alloc(struct usb_function_instance *fi)
