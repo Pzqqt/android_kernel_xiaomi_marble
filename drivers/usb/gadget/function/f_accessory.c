@@ -32,6 +32,8 @@
 #include <linux/kref.h>
 #include <linux/mutex.h>
 #include <linux/kernel.h>
+#include <linux/mm.h>
+#include <linux/slab.h>
 
 #include <linux/types.h>
 #include <linux/file.h>
@@ -99,6 +101,8 @@ struct acc_dev {
 	struct usb_function function;
 	struct usb_composite_dev *cdev;
 	spinlock_t lock;
+	/* Serializes bulk ep enable/disable/queue/dequeue; nests outside lock */
+	spinlock_t ep_lock;
 	struct kref kref;
 
 	struct usb_ep *ep_in;
@@ -154,6 +158,12 @@ struct acc_dev {
 	wait_queue_head_t hid_wq;
 	struct usb_request *rx_req[RX_REQ_MAX];
 	int rx_done;
+
+	/* Bulk request ownership, protected by lock; drained in unbind. */
+	bool rx_busy;
+	bool rx_in_flight;
+	bool rx_discard;
+	unsigned int tx_pending;
 
 	/* delayed work for handling ACCESSORY_START */
 	struct delayed_work start_work;
@@ -451,37 +461,45 @@ static void acc_set_disconnected(struct acc_dev *dev)
 
 static void acc_complete_in(struct usb_ep *ep, struct usb_request *req)
 {
-	struct acc_dev *dev = get_acc_dev();
+	/* the requests are freed before the function, which pins the dev */
+	struct acc_dev *dev = req->context;
+	unsigned long flags;
 
-	if (!dev)
-		return;
-
+	spin_lock_irqsave(&dev->lock, flags);
 	if (req->status == -ESHUTDOWN) {
 		pr_debug("acc_complete_in set disconnected");
 		acc_set_disconnected(dev);
+		dev->rx_done = 0;
+		if (dev->rx_in_flight)
+			dev->rx_discard = true;
+		wake_up(&dev->read_wq);
 	}
-
-	req_put(dev, &dev->tx_idle, req);
-
+	list_add_tail(&req->list, &dev->tx_idle);
+	dev->tx_pending--;
+	/* Wake under dev->lock so unbind cannot free dev first. */
 	wake_up(&dev->write_wq);
-	put_acc_dev(dev);
+	spin_unlock_irqrestore(&dev->lock, flags);
 }
 
 static void acc_complete_out(struct usb_ep *ep, struct usb_request *req)
 {
-	struct acc_dev *dev = get_acc_dev();
+	/* the requests are freed before the function, which pins the dev */
+	struct acc_dev *dev = req->context;
+	unsigned long flags;
 
-	if (!dev)
-		return;
-
-	dev->rx_done = 1;
+	spin_lock_irqsave(&dev->lock, flags);
 	if (req->status == -ESHUTDOWN) {
 		pr_debug("acc_complete_out set disconnected");
 		acc_set_disconnected(dev);
+		wake_up(&dev->write_wq);
 	}
-
+	dev->rx_done = (req->status == 0 && dev->online && !dev->disconnected &&
+			!dev->cleanup && !dev->rx_discard);
+	dev->rx_discard = false;
+	dev->rx_in_flight = false;
+	/* Wake under dev->lock so unbind cannot free dev first. */
 	wake_up(&dev->read_wq);
-	put_acc_dev(dev);
+	spin_unlock_irqrestore(&dev->lock, flags);
 }
 
 static void acc_complete_setup_noop(struct usb_ep *ep, struct usb_request *req);
@@ -1026,6 +1044,7 @@ static int create_bulk_endpoints(struct acc_dev *dev,
 		if (!req)
 			goto fail;
 		req->complete = acc_complete_in;
+		req->context = dev;
 		req_put(dev, &dev->tx_idle, req);
 	}
 	for (i = 0; i < RX_REQ_MAX; i++) {
@@ -1033,6 +1052,7 @@ static int create_bulk_endpoints(struct acc_dev *dev,
 		if (!req)
 			goto fail;
 		req->complete = acc_complete_out;
+		req->context = dev;
 		dev->rx_req[i] = req;
 	}
 
@@ -1055,92 +1075,179 @@ static ssize_t acc_read(struct file *fp, char __user *buf,
 {
 	struct acc_dev *dev = fp->private_data;
 	struct usb_request *req;
-	ssize_t r = count;
-	ssize_t data_length;
-	unsigned xfer;
+	void *kbuf;
+	ssize_t r = 0;
+	size_t data_length;
+	unsigned int xfer = 0, maxp;
 	int ret = 0;
 
 	pr_debug("acc_read(%zu)\n", count);
 
-	if (dev->disconnected) {
+	spin_lock_irq(&dev->lock);
+	if (dev->disconnected || dev->cleanup) {
+		spin_unlock_irq(&dev->lock);
 		pr_debug("acc_read disconnected");
 		return -ENODEV;
 	}
+	spin_unlock_irq(&dev->lock);
+
+	if (!count)
+		return 0;
 
 	if (count > BULK_BUFFER_SIZE)
 		count = BULK_BUFFER_SIZE;
 
-	/* we will block until we're online */
-	pr_debug("acc_read: waiting for online\n");
-	ret = wait_event_interruptible(dev->read_wq, dev->online);
-	if (ret < 0) {
-		r = ret;
-		goto done;
-	}
+	kbuf = kvmalloc(count, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
 
-	if (!dev->rx_req[0]) {
+	/* Block until online and no other reader or UDC owns rx_req[0]. */
+	pr_debug("acc_read: waiting for online\n");
+	spin_lock_irq(&dev->lock);
+	ret = wait_event_interruptible_lock_irq(dev->read_wq,
+						(dev->online && !dev->rx_busy &&
+						 !dev->rx_in_flight) ||
+						dev->disconnected ||
+						dev->cleanup, dev->lock);
+	if (ret < 0) {
+		spin_unlock_irq(&dev->lock);
+		kvfree(kbuf);
+		return ret;
+	}
+	if (dev->disconnected || dev->cleanup) {
+		spin_unlock_irq(&dev->lock);
+		kvfree(kbuf);
+		return -ENODEV;
+	}
+	dev->rx_busy = true;
+	req = dev->rx_req[0];
+	if (!req) {
+		spin_unlock_irq(&dev->lock);
 		pr_warn("acc_read: USB request already handled/freed");
 		r = -EINVAL;
 		goto done;
 	}
-
-	/*
-	 * Calculate the data length by considering termination character.
-	 * Then compansite the difference of rounding up to
-	 * integer multiple of maxpacket size.
-	 */
-	data_length = count;
-	data_length += dev->ep_out->maxpacket - 1;
-	data_length -= data_length % dev->ep_out->maxpacket;
-
 	if (dev->rx_done) {
-		// last req cancelled. try to get it.
-		req = dev->rx_req[0];
+		dev->rx_done = 0;
+		spin_unlock_irq(&dev->lock);
 		goto copy_data;
 	}
+	spin_unlock_irq(&dev->lock);
 
 requeue_req:
 	/* queue a request */
-	req = dev->rx_req[0];
-	req->length = data_length;
-	dev->rx_done = 0;
-	ret = usb_ep_queue(dev->ep_out, req, GFP_KERNEL);
-	if (ret < 0) {
+	spin_lock_irq(&dev->ep_lock);
+	spin_lock(&dev->lock);
+	if (!dev->online || dev->disconnected || dev->cleanup) {
+		spin_unlock(&dev->lock);
+		spin_unlock_irq(&dev->ep_lock);
 		r = -EIO;
 		goto done;
-	} else {
-		pr_debug("rx %p queue\n", req);
 	}
+	maxp = dev->ep_out ? dev->ep_out->maxpacket : 0;
+	if (!maxp) {
+		spin_unlock(&dev->lock);
+		spin_unlock_irq(&dev->ep_lock);
+		r = -EIO;
+		goto done;
+	}
+	data_length = roundup(count, maxp);
+	if (data_length > BULK_BUFFER_SIZE)
+		data_length = rounddown(BULK_BUFFER_SIZE, maxp);
+	if (!data_length) {
+		spin_unlock(&dev->lock);
+		spin_unlock_irq(&dev->ep_lock);
+		r = -EINVAL;
+		goto done;
+	}
+	req->length = data_length;
+	req->actual = 0;
+	req->status = 0;
+	dev->rx_done = 0;
+	dev->rx_discard = false;
+	dev->rx_in_flight = true;
+	spin_unlock(&dev->lock);
+
+	ret = usb_ep_queue(dev->ep_out, req, GFP_ATOMIC);
+	if (ret < 0) {
+		spin_lock(&dev->lock);
+		dev->rx_in_flight = false;
+		spin_unlock(&dev->lock);
+		spin_unlock_irq(&dev->ep_lock);
+		r = -EIO;
+		goto done;
+	}
+	spin_unlock_irq(&dev->ep_lock);
+	pr_debug("rx %p queue\n", req);
 
 	/* wait for a request to complete */
-	ret = wait_event_interruptible(dev->read_wq, dev->rx_done);
-	if (ret < 0) {
-		r = ret;
-		ret = usb_ep_dequeue(dev->ep_out, req);
-		if (ret != 0) {
-			// cancel failed. There can be a data already received.
-			// it will be retrieved in the next read.
-			pr_debug("acc_read: cancelling failed %d", ret);
+	spin_lock_irq(&dev->lock);
+	ret = wait_event_interruptible_lock_irq(dev->read_wq,
+						!dev->rx_in_flight ||
+						!dev->online ||
+						dev->disconnected ||
+						dev->cleanup,
+						dev->lock);
+	if (dev->rx_in_flight) {
+		/*
+		 * Cancel asynchronously without blocking uninterruptibly;
+		 * rx_in_flight prevents reuse or free until UDC gives it back.
+		 * Discard any late completion if the link or instance is gone.
+		 */
+		if (!dev->online || dev->disconnected || dev->cleanup)
+			dev->rx_discard = true;
+		spin_unlock_irq(&dev->lock);
+		spin_lock_irq(&dev->ep_lock);
+		spin_lock(&dev->lock);
+		if (dev->rx_in_flight && dev->ep_out && dev->ep_out->enabled) {
+			spin_unlock(&dev->lock);
+			usb_ep_dequeue(dev->ep_out, req);
+		} else {
+			spin_unlock(&dev->lock);
 		}
+		spin_unlock_irq(&dev->ep_lock);
+		r = ret < 0 ? ret : -EIO;
 		goto done;
 	}
+	if (!dev->online || dev->disconnected || dev->cleanup || !dev->rx_done) {
+		dev->rx_done = 0;
+		spin_unlock_irq(&dev->lock);
+		r = -EIO;
+		goto done;
+	}
+	dev->rx_done = 0;
+	spin_unlock_irq(&dev->lock);
 
 copy_data:
-	dev->rx_done = 0;
-	if (dev->online) {
-		/* If we got a 0-len packet, throw it back and try again. */
-		if (req->actual == 0)
-			goto requeue_req;
-
-		pr_debug("rx %p %u\n", req, req->actual);
-		xfer = (req->actual < count) ? req->actual : count;
-		r = xfer;
-		if (copy_to_user(buf, req->buf, xfer))
-			r = -EFAULT;
-	} else
+	if (req->status != 0) {
 		r = -EIO;
+		goto done;
+	}
+	/* If we got a 0-len packet, throw it back and try again. */
+	if (req->actual == 0) {
+		if (signal_pending(current)) {
+			r = -ERESTARTSYS;
+			goto done;
+		}
+		cond_resched();
+		goto requeue_req;
+	}
+
+	pr_debug("rx %p %u\n", req, req->actual);
+	xfer = (req->actual < count) ? req->actual : count;
+	memcpy(kbuf, req->buf, xfer);
+	r = xfer;
 
 done:
+	spin_lock_irq(&dev->lock);
+	dev->rx_busy = false;
+	wake_up(&dev->read_wq);
+	spin_unlock_irq(&dev->lock);
+
+	if (r > 0 && copy_to_user(buf, kbuf, xfer))
+		r = -EFAULT;
+	kvfree(kbuf);
+
 	pr_debug("acc_read returning %zd\n", r);
 	return r;
 }
@@ -1149,70 +1256,109 @@ static ssize_t acc_write(struct file *fp, const char __user *buf,
 	size_t count, loff_t *pos)
 {
 	struct acc_dev *dev = fp->private_data;
-	struct usb_request *req = 0;
-	ssize_t r = count;
-	unsigned xfer;
+	struct usb_request *req;
+	void *kbuf;
+	ssize_t written = 0;
+	unsigned int xfer, maxp;
+	int err = 0;
 	int ret;
 
 	pr_debug("acc_write(%zu)\n", count);
 
-	if (!dev->online || dev->disconnected) {
+	spin_lock_irq(&dev->lock);
+	if (!dev->online || dev->disconnected || dev->cleanup) {
+		spin_unlock_irq(&dev->lock);
 		pr_debug("acc_write disconnected or not online");
 		return -ENODEV;
 	}
+	spin_unlock_irq(&dev->lock);
+
+	if (!count)
+		return 0;
+
+	kbuf = kvmalloc(min_t(size_t, count, BULK_BUFFER_SIZE), GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
 
 	while (count > 0) {
-		/* get an idle tx request to use */
-		req = 0;
-		ret = wait_event_interruptible(dev->write_wq,
-			((req = req_get(dev, &dev->tx_idle)) || !dev->online));
-		if (!dev->online || dev->disconnected) {
-			pr_debug("acc_write dev->error\n");
-			r = -EIO;
+		if (signal_pending(current)) {
+			err = -ERESTARTSYS;
+			break;
+		}
+		cond_resched();
+
+		xfer = min_t(size_t, count, BULK_BUFFER_SIZE);
+		if (copy_from_user(kbuf, buf, xfer)) {
+			err = -EFAULT;
 			break;
 		}
 
-		if (!req) {
-			r = ret;
-			break;
-		}
-
-		if (count > BULK_BUFFER_SIZE) {
-			xfer = BULK_BUFFER_SIZE;
-			/* ZLP, They will be more TX requests so not yet. */
-			req->zero = 0;
-		} else {
-			xfer = count;
-			/* If the data length is a multple of the
-			 * maxpacket size then send a zero length packet(ZLP).
-			*/
-			req->zero = ((xfer % dev->ep_in->maxpacket) == 0);
-		}
-		if (copy_from_user(req->buf, buf, xfer)) {
-			r = -EFAULT;
-			break;
-		}
-
-		req->length = xfer;
-		ret = usb_ep_queue(dev->ep_in, req, GFP_KERNEL);
+		spin_lock_irq(&dev->lock);
+		ret = wait_event_interruptible_lock_irq(dev->write_wq,
+							!list_empty(&dev->tx_idle) ||
+							!dev->online ||
+							dev->disconnected ||
+							dev->cleanup,
+							dev->lock);
 		if (ret < 0) {
-			pr_debug("acc_write: xfer error %d\n", ret);
-			r = -EIO;
+			spin_unlock_irq(&dev->lock);
+			err = ret;
 			break;
 		}
+		if (!dev->online || dev->disconnected || dev->cleanup) {
+			spin_unlock_irq(&dev->lock);
+			pr_debug("%s: dev->error\n", __func__);
+			err = -EIO;
+			break;
+		}
+		req = list_first_entry(&dev->tx_idle, struct usb_request, list);
+		list_del(&req->list);
+		dev->tx_pending++;
+		spin_unlock_irq(&dev->lock);
+
+		memcpy(req->buf, kbuf, xfer);
+		req->length = xfer;
+
+		spin_lock_irq(&dev->ep_lock);
+		spin_lock(&dev->lock);
+		maxp = dev->ep_in ? dev->ep_in->maxpacket : 0;
+		if (!dev->online || dev->disconnected || dev->cleanup ||
+		    !maxp) {
+			list_add_tail(&req->list, &dev->tx_idle);
+			dev->tx_pending--;
+			wake_up(&dev->write_wq);
+			spin_unlock(&dev->lock);
+			spin_unlock_irq(&dev->ep_lock);
+			err = -EIO;
+			break;
+		}
+		/* Send ZLP only on the final chunk if maxpacket-aligned. */
+		req->zero = (xfer == count) && ((xfer % maxp) == 0);
+		spin_unlock(&dev->lock);
+
+		ret = usb_ep_queue(dev->ep_in, req, GFP_ATOMIC);
+		if (ret < 0) {
+			spin_lock(&dev->lock);
+			list_add_tail(&req->list, &dev->tx_idle);
+			dev->tx_pending--;
+			wake_up(&dev->write_wq);
+			spin_unlock(&dev->lock);
+			spin_unlock_irq(&dev->ep_lock);
+			pr_debug("acc_write: xfer error %d\n", ret);
+			err = -EIO;
+			break;
+		}
+		spin_unlock_irq(&dev->ep_lock);
 
 		buf += xfer;
 		count -= xfer;
-
-		/* zero this so we don't try to free it on error exit */
-		req = 0;
+		written += xfer;
 	}
 
-	if (req)
-		req_put(dev, &dev->tx_idle, req);
-
-	pr_debug("acc_write returning %zd\n", r);
-	return r;
+	kvfree(kbuf);
+	pr_debug("%s returning %zd\n", __func__,
+		 written ? written : (ssize_t)err);
+	return written ? written : err;
 }
 
 static long acc_ioctl(struct file *fp, unsigned code, unsigned long value)
@@ -1300,6 +1446,7 @@ static int acc_open(struct inode *ip, struct file *fp)
 static int acc_release(struct inode *ip, struct file *fp)
 {
 	struct acc_dev *dev = fp->private_data;
+	unsigned long flags;
 
 	if (!dev)
 		return -ENOENT;
@@ -1307,7 +1454,12 @@ static int acc_release(struct inode *ip, struct file *fp)
 	/* indicate that we are disconnected
 	 * still could be online so don't touch online flag
 	 */
+	spin_lock_irqsave(&dev->lock, flags);
 	dev->disconnected = 1;
+	dev->rx_done = 0;
+	if (dev->rx_in_flight)
+		dev->rx_discard = true;
+	spin_unlock_irqrestore(&dev->lock, flags);
 
 	fp->private_data = NULL;
 	WARN_ON(!atomic_xchg(&dev->open_excl, 0));
@@ -1777,9 +1929,26 @@ acc_function_unbind(struct usb_configuration *c, struct usb_function *f)
 	struct usb_request *req;
 	int i;
 
-	dev->online = 0;		/* clear online flag */
-	wake_up(&dev->read_wq);		/* unblock reads on closure */
-	wake_up(&dev->write_wq);	/* likewise for writes */
+	spin_lock_irq(&dev->ep_lock);
+	spin_lock(&dev->lock);
+	dev->online = 0;
+	spin_unlock(&dev->lock);
+	if (dev->ep_in)
+		usb_ep_disable(dev->ep_in);
+	if (dev->ep_out)
+		usb_ep_disable(dev->ep_out);
+	spin_unlock_irq(&dev->ep_lock);
+
+	wake_up(&dev->read_wq);
+	wake_up(&dev->write_wq);
+
+	/* Drain active readers, writers, and UDC-owned requests before free. */
+	spin_lock_irq(&dev->lock);
+	wait_event_lock_irq(dev->read_wq,
+			    !dev->rx_busy && !dev->rx_in_flight, dev->lock);
+	wait_event_lock_irq(dev->write_wq, !dev->tx_pending, dev->lock);
+	dev->rx_done = 0;
+	spin_unlock_irq(&dev->lock);
 
 	while ((req = req_get(dev, &dev->tx_idle)))
 		acc_request_free(req, dev->ep_in);
@@ -1933,49 +2102,73 @@ static int acc_function_set_alt(struct usb_function *f,
 {
 	struct acc_dev	*dev = func_to_dev(f);
 	struct usb_composite_dev *cdev = f->config->cdev;
+	unsigned long flags;
 	int ret;
 
 	DBG(cdev, "acc_function_set_alt intf: %d alt: %d\n", intf, alt);
 
+	spin_lock_irqsave(&dev->ep_lock, flags);
 	ret = config_ep_by_speed(cdev->gadget, f, dev->ep_in);
 	if (ret)
-		return ret;
+		goto err_unlock;
 
 	ret = usb_ep_enable(dev->ep_in);
 	if (ret)
-		return ret;
+		goto err_unlock;
 
 	ret = config_ep_by_speed(cdev->gadget, f, dev->ep_out);
 	if (ret)
-		return ret;
+		goto err_unlock;
 
 	ret = usb_ep_enable(dev->ep_out);
 	if (ret) {
 		usb_ep_disable(dev->ep_in);
-		return ret;
+		goto err_unlock;
 	}
 
+	spin_lock(&dev->lock);
+	/* do not hand data from a previous session to this one */
+	dev->rx_done = 0;
+	if (dev->rx_in_flight)
+		dev->rx_discard = true;
 	dev->online = 1;
 	dev->disconnected = 0; /* if online then not disconnected */
+	spin_unlock(&dev->lock);
+	spin_unlock_irqrestore(&dev->ep_lock, flags);
 
 	/* readers may be blocked waiting for us to go online */
 	wake_up(&dev->read_wq);
 	return 0;
+
+err_unlock:
+	spin_unlock_irqrestore(&dev->ep_lock, flags);
+	return ret;
 }
 
 static void acc_function_disable(struct usb_function *f)
 {
 	struct acc_dev	*dev = func_to_dev(f);
 	struct usb_composite_dev	*cdev = dev->cdev;
+	unsigned long flags;
 
 	DBG(cdev, "acc_function_disable\n");
+	spin_lock_irqsave(&dev->ep_lock, flags);
+	spin_lock(&dev->lock);
 	acc_set_disconnected(dev); /* this now only sets disconnected */
 	dev->online = 0; /* so now need to clear online flag here too */
-	usb_ep_disable(dev->ep_in);
-	usb_ep_disable(dev->ep_out);
+	dev->rx_done = 0;
+	if (dev->rx_in_flight)
+		dev->rx_discard = true;
+	spin_unlock(&dev->lock);
+	if (dev->ep_in)
+		usb_ep_disable(dev->ep_in);
+	if (dev->ep_out)
+		usb_ep_disable(dev->ep_out);
+	spin_unlock_irqrestore(&dev->ep_lock, flags);
 
-	/* readers may be blocked waiting for us to go online */
+	/* readers and writers may be blocked waiting on a request */
 	wake_up(&dev->read_wq);
+	wake_up(&dev->write_wq);
 
 	VDBG(cdev, "%s disabled\n", dev->function.name);
 }
@@ -2000,6 +2193,7 @@ static int acc_setup(void)
 
 	kref_init(&dev->kref);
 	spin_lock_init(&dev->lock);
+	spin_lock_init(&dev->ep_lock);
 	init_waitqueue_head(&dev->read_wq);
 	init_waitqueue_head(&dev->write_wq);
 	init_waitqueue_head(&dev->hid_wq);
