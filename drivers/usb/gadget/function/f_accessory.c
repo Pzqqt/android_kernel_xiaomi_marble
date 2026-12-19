@@ -77,6 +77,8 @@ struct acc_hid_dev {
 	int report_desc_len;
 	/* number of bytes of report_desc we have received so far */
 	int report_desc_offset;
+	/* largest parsed HID input report size (in bytes) */
+	unsigned int max_in_report_size;
 };
 
 enum acc_ep0_op {
@@ -748,17 +750,67 @@ static void acc_complete_send_hid_event(struct usb_ep *ep,
 	put_acc_dev(dev);
 }
 
+/* Caller must hold hid->driver_input_lock. */
+static int acc_hid_check_reports(struct hid_device *hid,
+				 unsigned int *max_in_report_size)
+{
+	struct hid_report *report;
+	struct hid_report_enum *report_enum;
+	unsigned int max_in = 0;
+	int i;
+
+	for (i = 0; i < HID_REPORT_TYPES; i++) {
+		report_enum = &hid->report_enum[i];
+		list_for_each_entry(report, &report_enum->report_list, list) {
+			unsigned int expected_size = DIV_ROUND_UP(report->size, 8);
+
+			/*
+			 * hid_report_len() is not used here because it relies on
+			 * report->id > 0 to determine if an extra byte is needed.
+			 * However, hid_report_raw_event() uses report_enum->numbered.
+			 * If a descriptor has some reports with IDs and some without,
+			 * hid_report_len() will underestimate the size of the ID-less
+			 * report by 1 byte, leading to a 1-byte OOB write.
+			 */
+			if (report_enum->numbered)
+				expected_size++;
+
+			if (expected_size > USB_COMP_EP0_BUFSIZ) {
+				pr_err_ratelimited("AOA hid report size %u is too large\n",
+						   expected_size);
+				return -EINVAL;
+			}
+			if (i == HID_INPUT_REPORT && expected_size > max_in)
+				max_in = expected_size;
+		}
+	}
+
+	if (max_in_report_size)
+		*max_in_report_size = max_in;
+	return 0;
+}
+
 static int acc_hid_parse(struct hid_device *hid)
 {
 	struct acc_hid_dev *hdev = hid->driver_data;
 
-	hid_parse_report(hid, hdev->report_desc, hdev->report_desc_len);
-	return 0;
+	return hid_parse_report(hid, hdev->report_desc, hdev->report_desc_len);
 }
 
 static int acc_hid_start(struct hid_device *hid)
 {
-	return 0;
+	/*
+	 * 5.10 lacks hid->initial_quirks and hid_device_probe() resets
+	 * hid->quirks before calling probe(), so set NO_INIT_REPORTS here
+	 * before hid_hw_start() calls hid_connect().
+	 */
+	hid->quirks |= HID_QUIRK_NO_INIT_REPORTS;
+
+	/*
+	 * Reject oversized reports before hid_connect() exposes input or
+	 * hidraw nodes. hid_device_probe() holds hid->driver_input_lock.
+	 */
+	return acc_hid_check_reports(hid, NULL);
 }
 
 static void acc_hid_stop(struct hid_device *hid)
@@ -777,7 +829,7 @@ static void acc_hid_close(struct hid_device *hid)
 static int acc_hid_raw_request(struct hid_device *hid, unsigned char reportnum,
 	__u8 *buf, size_t len, unsigned char rtype, int reqtype)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static struct hid_ll_driver acc_hid_ll_driver = {
@@ -1201,32 +1253,10 @@ static const struct file_operations acc_fops = {
 	.release = acc_release,
 };
 
-static int acc_hid_probe(struct hid_device *hdev,
-		const struct hid_device_id *id)
-{
-	int ret;
-
-	ret = hid_parse(hdev);
-	if (ret)
-		return ret;
-	return hid_hw_start(hdev, HID_CONNECT_DEFAULT);
-}
-
 static struct miscdevice acc_device = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "usb_accessory",
 	.fops = &acc_fops,
-};
-
-static const struct hid_device_id acc_hid_table[] = {
-	{ HID_USB_DEVICE(HID_ANY_ID, HID_ANY_ID) },
-	{ }
-};
-
-static struct hid_driver acc_hid_driver = {
-	.name = "USB accessory",
-	.id_table = acc_hid_table,
-	.probe = acc_hid_probe,
 };
 
 /*
@@ -1593,9 +1623,6 @@ __acc_function_bind(struct usb_configuration *c,
 		}
 		dev->cdev = c->cdev;
 	}
-	ret = hid_register_driver(&acc_hid_driver);
-	if (ret)
-		return ret;
 
 	spin_lock_irqsave(&dev->lock, flags);
 	dev->start_requested = 0;
@@ -1668,7 +1695,6 @@ kill_all_hid_devices(struct acc_dev *dev)
 static void
 acc_hid_unbind(struct acc_dev *dev)
 {
-	hid_unregister_driver(&acc_hid_driver);
 	kill_all_hid_devices(dev);
 }
 
@@ -1717,6 +1743,8 @@ static void acc_start_work(struct work_struct *data)
 static int acc_hid_init(struct acc_hid_dev *hdev)
 {
 	struct hid_device *hid;
+	unsigned int max_in_report_size = 0;
+	unsigned long flags;
 	int ret;
 
 	hid = hid_allocate_device();
@@ -1732,11 +1760,22 @@ static int acc_hid_init(struct acc_hid_dev *hdev)
 	hid->driver_data = hdev;
 	ret = hid_add_device(hid);
 	if (ret) {
-		pr_err("can't add hid device: %d\n", ret);
+		pr_err_ratelimited("can't add hid device: %d\n", ret);
 		hid_destroy_device(hid);
 		return ret;
 	}
 
+	down(&hid->driver_input_lock);
+	if (!(hid->status & HID_STAT_PARSED) ||
+	    acc_hid_check_reports(hid, &max_in_report_size)) {
+		up(&hid->driver_input_lock);
+		hid_destroy_device(hid);
+		return -EINVAL;
+	}
+	spin_lock_irqsave(&hdev->dev->lock, flags);
+	hdev->max_in_report_size = max_in_report_size;
+	spin_unlock_irqrestore(&hdev->dev->lock, flags);
+	up(&hid->driver_input_lock);
 	hdev->hid = hid;
 	return 0;
 }
