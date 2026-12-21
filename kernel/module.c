@@ -3583,6 +3583,9 @@ static char *custom_module_blacklist[] = {
 #if IS_BUILTIN(CONFIG_MQ_IOSCHED_ADIOS)
     "adios",
 #endif
+#if IS_BUILTIN(CONFIG_TCP_CONG_ROCCET)
+    "tcp_roccet",
+#endif
 #if IS_ENABLED(CONFIG_CORESIGHT_PLACEHOLDER) || IS_ENABLED(CONFIG_CORESIGHT_AMBA_PLACEHOLDER)
     /* Coresight */
     "coresight", "coresight_csr", "coresight_cti", "coresight_dummy", "coresight_funnel",
