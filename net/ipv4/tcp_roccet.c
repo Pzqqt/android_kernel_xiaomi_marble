@@ -1126,34 +1126,36 @@ static void roccet_handle_state_transitions(struct sock *sk,
 	}
 }
 
-static void roccet_cwnd_event_tx_start(struct sock *sk)
+static void roccet_cwnd_event(struct sock *sk, enum tcp_ca_event event)
 {
-	struct roccettcp *ca = inet_csk_ca(sk);
-	struct tcp_sock *tp = tcp_sk(sk);
-	u32 now = tcp_jiffies32;
-	enum roccet_state prev_state = ca->state;
-	s32 delta;
+	if (event == CA_EVENT_TX_START) {
+		struct roccettcp *ca = inet_csk_ca(sk);
+		struct tcp_sock *tp = tcp_sk(sk);
+		u32 now = tcp_jiffies32;
+		enum roccet_state prev_state = ca->state;
+		s32 delta;
 
-	delta = now - tcp_sk(sk)->lsndtime;
+		delta = now - tcp_sk(sk)->lsndtime;
 
-	/* We were application limited (idle) for a while.
-	 * Shift epoch_start to keep cwnd growth to cubic curve.
-	 */
-	if (ca->epoch_start && delta > 0) {
-		ca->epoch_start += delta;
-		if (after(ca->epoch_start, now))
-			ca->epoch_start = now;
+		/* We were application limited (idle) for a while.
+		 * Shift epoch_start to keep cwnd growth to cubic curve.
+		 */
+		if (ca->epoch_start && delta > 0) {
+			ca->epoch_start += delta;
+			if (after(ca->epoch_start, now))
+				ca->epoch_start = now;
+		}
+
+		/* After idle periods, go into LAUNCH with slow start */
+		if (READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_slow_start_after_idle) &&
+		    delta >= inet_csk(sk)->icsk_rto) {
+			tp->snd_ssthresh = tcp_snd_cwnd(tp);
+			tcp_snd_cwnd_set(tp, min(TCP_INIT_CWND, tp->snd_cwnd_clamp));
+			ca->state = LAUNCH;
+		}
+
+		roccet_handle_state_transitions(sk, prev_state, jiffies_to_usecs(now));
 	}
-
-	/* After idle periods, go into LAUNCH with slow start */
-	if (READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_slow_start_after_idle) &&
-	    delta >= inet_csk(sk)->icsk_rto) {
-		tp->snd_ssthresh = tcp_snd_cwnd(tp);
-		tcp_snd_cwnd_set(tp, min(TCP_INIT_CWND, tp->snd_cwnd_clamp));
-		ca->state = LAUNCH;
-	}
-
-	roccet_handle_state_transitions(sk, prev_state, jiffies_to_usecs(now));
 }
 
 /* Handle different loss-states and perform adequate cwnd reductions.
@@ -1304,8 +1306,7 @@ static void roccet_drain_update(struct sock *sk, u32 now)
 	}
 }
 
-static void roccet_control(struct sock *sk, u32 ack, int flag,
-			   const struct rate_sample *rs)
+static void roccet_control(struct sock *sk, const struct rate_sample *rs)
 {
 	struct roccettcp *ca = inet_csk_ca(sk);
 
@@ -1372,7 +1373,7 @@ static struct tcp_congestion_ops roccet_tcp __read_mostly = {
 	.ssthresh = roccet_recalc_ssthresh,
 	.set_state = roccet_state,
 	.undo_cwnd = tcp_reno_undo_cwnd,
-	.cwnd_event_tx_start = roccet_cwnd_event_tx_start,
+	.cwnd_event = roccet_cwnd_event,
 	.pkts_acked = roccet_acked,
 	.cong_control = roccet_control,
 	.owner = THIS_MODULE,
