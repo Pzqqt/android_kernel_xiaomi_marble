@@ -174,6 +174,32 @@ static inline void tcp_snd_cwnd_set(struct tcp_sock *tp, u32 val)
 	tp->snd_cwnd = val;
 }
 
+#ifdef MODULE
+/* HACK: Copied from the `tcp_cong_avoid_ai` function in tcp_cong.c */
+/* In theory this is tp->snd_cwnd += 1 / tp->snd_cwnd (or alternative w),
+ * for every packet that was ACKed.
+ */
+static void _tcp_cong_avoid_ai(struct tcp_sock *tp, u32 w, u32 acked)
+{
+	/* If credits accumulated at a higher w, apply them gently now. */
+	if (tp->snd_cwnd_cnt >= w) {
+		tp->snd_cwnd_cnt = 0;
+		tp->snd_cwnd++;
+	}
+
+	tp->snd_cwnd_cnt += acked;
+	if (tp->snd_cwnd_cnt >= w) {
+		u32 delta = tp->snd_cwnd_cnt / w;
+
+		tp->snd_cwnd_cnt -= delta * w;
+		tp->snd_cwnd += delta;
+	}
+	tp->snd_cwnd = min(tp->snd_cwnd, tp->snd_cwnd_clamp);
+}
+#else
+#define _tcp_cong_avoid_ai tcp_cong_avoid_ai
+#endif
+
 /* Check & set the new beta parameter candidate value.
  */
 static int beta_param_set(const char *val, const struct kernel_param *kp)
@@ -995,7 +1021,7 @@ static void roccet_orbiter_update(struct sock *sk, u32 acked)
 	}
 
 	bictcp_update(ca, tcp_snd_cwnd(tp), acked);
-	tcp_cong_avoid_ai(tp, max(1, ca->cnt), acked);
+	_tcp_cong_avoid_ai(tp, max(1, ca->cnt), acked);
 }
 
 /* The Cubic ssthresh calculation is also used for ROCCET.
