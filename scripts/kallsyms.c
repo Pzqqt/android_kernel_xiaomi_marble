@@ -75,6 +75,14 @@ static struct sym_arr token_syms[0x10000];
 static unsigned char best_table[256][2];
 static unsigned char best_table_len[256];
 
+
+static void usage(void)
+{
+	fprintf(stderr, "Usage: kallsyms [--all-symbols] "
+			"[--base-relative] < in.map > out.S\n");
+	exit(1);
+}
+
 static unsigned int sym_arr_last(const struct sym_arr *arr)
 {
 	return arr->cnt ? arr->sym_indexes[arr->cnt - 1] : UINT_MAX;
@@ -106,13 +114,6 @@ static void sym_arr_free(struct sym_arr *arr)
 	arr->sym_indexes = NULL;
 	arr->cnt = 0;
 	arr->cap = 0;
-}
-
-static void usage(void)
-{
-	fprintf(stderr, "Usage: kallsyms [--all-symbols] "
-			"[--base-relative] < in.map > out.S\n");
-	exit(1);
 }
 
 static char *sym_name(const struct sym_entry *s)
