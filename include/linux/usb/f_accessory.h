@@ -20,4 +20,14 @@
 
 #include <uapi/linux/usb/f_accessory.h>
 
+#if IS_ENABLED(CONFIG_USB_F_ACC)
+struct usb_composite_dev;
+struct usb_ctrlrequest;
+
+int acc_ctrlrequest_composite(struct usb_composite_dev *cdev,
+			      const struct usb_ctrlrequest *ctrl);
+void acc_disconnect(void);
+void acc_ep0_unbind(struct usb_composite_dev *cdev);
+#endif
+
 #endif /* __LINUX_USB_F_ACCESSORY_H */
