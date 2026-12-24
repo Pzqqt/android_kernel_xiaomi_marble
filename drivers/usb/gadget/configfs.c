@@ -10,16 +10,15 @@
 #include "u_f.h"
 #include "u_os_desc.h"
 
+#ifdef CONFIG_USB_CONFIGFS_F_ACC
+#include <linux/usb/f_accessory.h>
+#endif
+
 #ifdef CONFIG_USB_CONFIGFS_UEVENT
 #include <linux/platform_device.h>
 #include <linux/kdev_t.h>
 #include <linux/usb/ch9.h>
 
-#ifdef CONFIG_USB_CONFIGFS_F_ACC
-extern int acc_ctrlrequest_composite(struct usb_composite_dev *cdev,
-				const struct usb_ctrlrequest *ctrl);
-void acc_disconnect(void);
-#endif
 static struct class *android_class;
 static struct device *android_device;
 static int index;
@@ -1534,12 +1533,17 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
 	gi = container_of(cdev, struct gadget_info, cdev);
 	spin_lock_irqsave(&gi->spinlock, flags);
 	gi->unbind = 1;
+#ifdef CONFIG_USB_CONFIGFS_F_ACC
+	acc_disconnect();
+#endif
 	spin_unlock_irqrestore(&gi->spinlock, flags);
-
 	kfree(otg_desc[0]);
 	otg_desc[0] = NULL;
 	purge_configs_funcs(gi);
 	composite_dev_cleanup(cdev);
+#ifdef CONFIG_USB_CONFIGFS_F_ACC
+	acc_ep0_unbind(cdev);
+#endif
 	usb_ep_autoconfig_reset(cdev->gadget);
 	spin_lock_irqsave(&gi->spinlock, flags);
 	cdev->gadget = NULL;
@@ -1550,6 +1554,40 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
 }
 
 #ifdef CONFIG_USB_CONFIGFS_UEVENT
+/*
+ * True no-op completion for reset ep0 requests: must not acquire cdev->lock
+ * (cdns3/setup_continue) and must not locklessly dereference req->context
+ * (sibling functions or composite_setup() can overwrite it with non-cdev
+ * pointers without barriers).
+ */
+static void android_setup_complete(struct usb_ep *ep, struct usb_request *req)
+{
+}
+
+static bool android_reset_ep0_req(struct usb_gadget *gadget,
+				  struct usb_composite_dev *cdev)
+{
+	spin_lock(&cdev->lock);
+	/*
+	 * Preserve an active delayed-status response, but do not skip reset on
+	 * cdev->setup_pending: upstream functions with custom ep0 completions
+	 * and synchronous UDCs leave setup_pending stuck true across setups.
+	 */
+	if (cdev->delayed_status) {
+		spin_unlock(&cdev->lock);
+		return false;
+	}
+
+	cdev->req->zero = 0;
+	cdev->req->length = 0;
+	WRITE_ONCE(cdev->req->context, cdev);
+	/* Pairs with smp_load_acquire(&req->complete) in ep0 completions. */
+	smp_store_release(&cdev->req->complete, android_setup_complete);
+	gadget->ep0->driver_data = cdev;
+	spin_unlock(&cdev->lock);
+	return true;
+}
+
 static int android_setup(struct usb_gadget *gadget,
 			const struct usb_ctrlrequest *c)
 {
@@ -1558,45 +1596,79 @@ static int android_setup(struct usb_gadget *gadget,
 	struct gadget_info *gi;
 	int value = -EOPNOTSUPP;
 	struct usb_function_instance *fi;
+	struct usb_ctrlrequest ctrl = *c;
+	u16 w_length = le16_to_cpu(ctrl.wLength);
 
-	if (!android_device)
+	cdev = get_gadget_data(gadget);
+	if (!cdev)
 		return 0;
 
-	gi = dev_get_drvdata(android_device);
+	gi = container_of(cdev, struct gadget_info, cdev);
 	spin_lock_irqsave(&gi->spinlock, flags);
 	cdev = get_gadget_data(gadget);
-	if (!cdev || gi->unbind) {
-		spin_unlock_irqrestore(&gi->spinlock, flags);
-		return 0;
+	if (!cdev || gi->unbind || !cdev->req) {
+		value = 0;
+		goto out_unlock;
 	}
 
+	spin_lock(&cdev->lock);
 	if (!gi->connected) {
 		gi->connected = 1;
 		schedule_work(&gi->work);
 	}
+	spin_unlock(&cdev->lock);
 
-	list_for_each_entry(fi, &gi->available_func, cfs_list) {
-		if (fi != NULL && fi->f != NULL && fi->f->setup != NULL) {
-			value = fi->f->setup(fi->f, c);
-			if (value >= 0)
-				break;
-		}
+	/* Match composite_setup(): clamp IN and reject oversized OUT data. */
+	if (w_length > USB_COMP_EP0_BUFSIZ) {
+		if (ctrl.bRequestType & USB_DIR_IN)
+			ctrl.wLength = cpu_to_le16(USB_COMP_EP0_BUFSIZ);
+		else
+			goto out_unlock;
 	}
 
 #ifdef CONFIG_USB_CONFIGFS_F_ACC
-	if (value < 0)
-		value = acc_ctrlrequest_composite(cdev, c);
+	/*
+	 * Dispatch AOA before sibling functions so sibling cdev->req resets
+	 * cannot clobber an active AOA data-stage transfer before
+	 * acc_ctrlrequest() validates active transfers.
+	 */
+	value = acc_ctrlrequest_composite(cdev, &ctrl);
+	if (value < 0 && value != -EOPNOTSUPP && value != -ENODEV)
+		goto out_unlock;
 #endif
 
-	if (value < 0)
-		value = composite_setup(gadget, c);
+	/* Reset shared cdev->req around direct sibling function setup calls. */
+	if (value < 0) {
+		bool ran_sibling = false;
 
-	if (c->bRequest == USB_REQ_SET_CONFIGURATION &&
-						cdev->config) {
+		list_for_each_entry(fi, &gi->available_func, cfs_list) {
+			if (fi != NULL && fi->f != NULL &&
+			    fi->f->setup != NULL) {
+				if (!android_reset_ep0_req(gadget, cdev))
+					break;
+				ran_sibling = true;
+				value = fi->f->setup(fi->f, &ctrl);
+				if (value >= 0)
+					break;
+			}
+		}
+		if (ran_sibling && value < 0)
+			android_reset_ep0_req(gadget, cdev);
+	}
+
+	if (value < 0)
+		value = composite_setup(gadget, &ctrl);
+
+	spin_lock(&cdev->lock);
+	if (ctrl.bRequestType == 0 &&
+	    ctrl.bRequest == USB_REQ_SET_CONFIGURATION &&
+	    value >= 0 && cdev->config) {
 		schedule_work(&gi->work);
 	}
-	spin_unlock_irqrestore(&gi->spinlock, flags);
+	spin_unlock(&cdev->lock);
 
+out_unlock:
+	spin_unlock_irqrestore(&gi->spinlock, flags);
 	return value;
 }
 
@@ -1639,14 +1711,6 @@ static void configfs_composite_disconnect(struct usb_gadget *gadget)
 	if (!cdev)
 		return;
 
-#ifdef CONFIG_USB_CONFIGFS_F_ACC
-	/*
-	 * accessory HID support can be active while the
-	 * accessory function is not actually enabled,
-	 * so we need to inform it when we are disconnected.
-	 */
-	acc_disconnect();
-#endif
 	gi = container_of(cdev, struct gadget_info, cdev);
 	spin_lock_irqsave(&gi->spinlock, flags);
 	cdev = get_gadget_data(gadget);
@@ -1655,9 +1719,19 @@ static void configfs_composite_disconnect(struct usb_gadget *gadget)
 		return;
 	}
 
+#ifdef CONFIG_USB_CONFIGFS_F_ACC
+	/*
+	 * accessory HID support can be active while the
+	 * accessory function is not actually enabled,
+	 * so we need to inform it when we are disconnected.
+	 */
+	acc_disconnect();
+#endif
 #ifdef CONFIG_USB_CONFIGFS_UEVENT
+	spin_lock(&cdev->lock);
 	gi->connected = 0;
 	schedule_work(&gi->work);
+	spin_unlock(&cdev->lock);
 #endif
 	composite_disconnect(gadget);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
@@ -1681,6 +1755,9 @@ static void configfs_composite_reset(struct usb_gadget *gadget)
 		return;
 	}
 
+#ifdef CONFIG_USB_CONFIGFS_F_ACC
+	acc_disconnect();
+#endif
 	composite_reset(gadget);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 }
