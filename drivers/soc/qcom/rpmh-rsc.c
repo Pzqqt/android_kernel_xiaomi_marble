@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #define pr_fmt(fmt) "%s " fmt, KBUILD_MODNAME
@@ -1051,14 +1051,22 @@ int rpmh_rsc_mode_solver_set(struct rsc_drv *drv, bool enable)
  *
  * Return:
  * * 0			- success
+ * * -ENOMEM		- could not allocate the command copy
  * * -ENODEV            - no fast-path TCS available
  */
 int rpmh_rsc_init_fast_path(struct rsc_drv *drv, const struct tcs_request *msg)
 {
 	int tcs_id;
+	struct tcs_cmd *cmds;
 
 	if (!drv->tcs[FAST_PATH_TCS].num_tcs)
 		return -ENODEV;
+
+	cmds = devm_kcalloc(drv->dev, msg->num_cmds, sizeof(*cmds), GFP_KERNEL);
+	if (!cmds)
+		return -ENOMEM;
+
+	memcpy(cmds, msg->cmds, msg->num_cmds * sizeof(*cmds));
 
 	tcs_id = drv->tcs[FAST_PATH_TCS].offset;
 
@@ -1066,6 +1074,15 @@ int rpmh_rsc_init_fast_path(struct rsc_drv *drv, const struct tcs_request *msg)
 	enable_tcs_irq(drv, tcs_id, false);
 
 	__tcs_buffer_write(drv, tcs_id, 0, msg);
+
+	/* Drop any copy kept by an earlier call before replacing it */
+	if (drv->fast_path_msg.cmds)
+		devm_kfree(drv->dev, drv->fast_path_msg.cmds);
+
+	drv->fast_path_msg.state = msg->state;
+	drv->fast_path_msg.num_cmds = msg->num_cmds;
+	drv->fast_path_msg.wait_for_compl = msg->wait_for_compl;
+	drv->fast_path_msg.cmds = cmds;
 
 	return 0;
 }
@@ -1138,11 +1155,30 @@ static void rpmh_rsc_tcs_irq_enable(struct rsc_drv *drv)
 	writel_relaxed(drv->tcs[ACTIVE_TCS].mask, drv->tcs_base + RSC_DRV_IRQ_ENABLE);
 }
 
+static void rpmh_rsc_restore_fast_path(struct rsc_drv *drv)
+{
+	int tcs_id;
+
+	if (!drv->fast_path_msg.cmds)
+		return;
+
+	tcs_id = drv->tcs[FAST_PATH_TCS].offset;
+
+	spin_lock_irq(&drv->lock);
+
+	/* We won't use the AMC IRQ to confirm if the TCS is free */
+	enable_tcs_irq(drv, tcs_id, false);
+
+	__tcs_buffer_write(drv, tcs_id, 0, &drv->fast_path_msg);
+	spin_unlock_irq(&drv->lock);
+}
+
 static int rpmh_rsc_restore_noirq(struct device *dev)
 {
 	struct rsc_drv *drv = dev_get_drvdata(dev);
 
 	rpmh_rsc_tcs_irq_enable(drv);
+	rpmh_rsc_restore_fast_path(drv);
 
 	return 0;
 }
